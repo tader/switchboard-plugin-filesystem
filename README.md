@@ -6,7 +6,13 @@ A Switchboard plugin implementing filesystem v1 for enrolled ordinary folders. S
 
 The plugin runs directly under Node 24 and uses the host's Python 3 and C library for the native worker. It has no package installation step. For a local install, copy `plugin.json`, `package.json`, `index.ts`, `helper.py`, `windows_helper.py`, `filesystem-v1.json`, and `docs/` to the plugin directory. Use a Switchboard build with the filesystem contract enabled. The schema snapshot SHA-256 is `5284ff82df26ce54baaee2cdfb35ab6d95b756fede6255be354202cc5d96b84a`.
 
-This source includes Linux and Darwin backends. Darwin requires native qualification, especially APFS lookup, exclusive rename, private staging and ACL behavior. The Windows qualification worker uses NTFS directory handles for lookup and mutations. Whole-file publication and upload staging are available behind an administrator preview setting for disposable NTFS folders. Native verification remains pending.
+## Qualified configurations
+
+- Linux 7.0.14-14-pve on x86-64 with local ZFS.
+- macOS 27.2.1 (26B131) on M1 arm64 with local case-insensitive APFS. Replacing a destination with an extended ACL returns `operation_not_supported` and preserves its bytes and ACL.
+- Windows 11 Pro 25H2 build 26200.9974 with local NTFS. Junction and hard-link rejection passed. Whole-file publication and staged uploads were qualified with the Windows publication preview setting enabled on disposable folders. The native file-symlink check was waived and remains unverified.
+
+See the [setup guide](docs/setup.md) for the required `SWITCHBOARD_SHARED_CONTRACTS=1` server setting.
 
 ## Verification
 

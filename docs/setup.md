@@ -9,9 +9,13 @@ Share folders used by local applications you trust. If another local program mov
 
 ## Host setup
 
-Run Switchboard as an unprivileged user with access to the selected folders. On Linux, this build uses `/usr/bin/python3`, the kernel's `openat2` and filesystem support for statx birth time, exclusive rename and atomic replacement. Use a local filesystem. The Linux native verification used ZFS on x86-64. macOS source is included for native qualification. Use a disposable APFS folder when qualifying that build. On Darwin, the staged publication preview accepts destinations without extended ACLs.
+Use a Switchboard build that includes filesystem v1. Set `SWITCHBOARD_SHARED_CONTRACTS=1` in the Switchboard server environment and restart it. For peer access, set it on both Switchboard instances and restart both. This setting enables filesystem contract calls and peer negotiation.
 
-Windows has a qualification build for local NTFS folders with reads, in-place writes and namespace operations. For a disposable read/write root, the **Windows publication preview** setting enables whole-file publication and staged transfers during verification. Set the absolute path to Python 3 in **Plugins → Local folders**. Use `python -I windows_helper.py enroll C:\path\to\selected-folder notes read-only` to enroll a disposable folder. Use `read-write` to qualify write operations. This build requires native verification before use.
+Run the server as an unprivileged user with access to the selected folders. On Linux, this build uses `/usr/bin/python3`, the kernel's `openat2` and filesystem support for statx birth time, exclusive rename and atomic replacement. Qualification used x86-64 Linux 7.0.14-14-pve and local ZFS.
+
+On macOS, qualification used macOS 27.2.1 (26B131) on M1 arm64 and local case-insensitive APFS. Replacing a destination with an extended ACL returns `operation_not_supported` and preserves the original bytes and ACL.
+
+On Windows, qualification used Windows 11 Pro 25H2 build 26200.9974 and local NTFS. Junction and hard-link rejection passed. Native file-symlink rejection remains unverified, and the fixture check was waived. Set the absolute path to Python 3 in **Plugins → Local folders**. Use `python -I windows_helper.py enroll C:\path\to\selected-folder notes read-only` to enroll a disposable folder. To qualify whole-file publication and staged transfers, enroll a disposable read/write root and enable **Windows publication preview**.
 
 Install the plugin directory as `plugins/filesystem-local` in the Switchboard data directory. As the account running Switchboard, run the helper once for each root. The command prints a root record for the private configuration.
 
