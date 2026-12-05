@@ -1,0 +1,1042 @@
+{
+  "version": 1,
+  "revision": 1,
+  "operations": {
+    "filesystem.roots.list": {
+      "input": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "output": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/definitions/root"
+            },
+            "maxItems": 100
+          },
+          "nextCursor": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "coverage": {
+            "$ref": "#/definitions/coverage"
+          }
+        },
+        "required": [
+          "items",
+          "coverage"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "filesystem.entries.list": {
+      "input": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "rootId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "path": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255,
+              "pattern": "^(?!\\.{1,2}$)(?![A-Za-z]:)[^/\\\\\\u0000-\\u001f:]+$"
+            },
+            "maxItems": 128
+          },
+          "cursor": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        },
+        "required": [
+          "rootId",
+          "path"
+        ],
+        "additionalProperties": false
+      },
+      "output": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/definitions/entry"
+            },
+            "maxItems": 100
+          },
+          "nextCursor": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "coverage": {
+            "$ref": "#/definitions/coverage"
+          }
+        },
+        "required": [
+          "items",
+          "coverage"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "filesystem.entries.get": {
+      "input": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "rootId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "path": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255,
+              "pattern": "^(?!\\.{1,2}$)(?![A-Za-z]:)[^/\\\\\\u0000-\\u001f:]+$"
+            },
+            "maxItems": 128
+          }
+        },
+        "required": [
+          "rootId",
+          "path"
+        ],
+        "additionalProperties": false
+      },
+      "output": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "$ref": "#/definitions/entry"
+      }
+    },
+    "filesystem.content.get": {
+      "input": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "rootId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "path": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255,
+              "pattern": "^(?!\\.{1,2}$)(?![A-Za-z]:)[^/\\\\\\u0000-\\u001f:]+$"
+            },
+            "maxItems": 128
+          },
+          "offset": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]{0,19})$"
+          },
+          "length": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 524288
+          },
+          "version": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          }
+        },
+        "required": [
+          "rootId",
+          "path"
+        ],
+        "additionalProperties": false,
+        "dependencies": {
+          "offset": [
+            "length"
+          ],
+          "length": [
+            "offset"
+          ]
+        }
+      },
+      "output": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "$ref": "#/definitions/content"
+      }
+    },
+    "filesystem.files.create": {
+      "input": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "rootId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "path": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255,
+              "pattern": "^(?!\\.{1,2}$)(?![A-Za-z]:)[^/\\\\\\u0000-\\u001f:]+$"
+            },
+            "maxItems": 128,
+            "minItems": 1
+          },
+          "data": {
+            "type": "string",
+            "maxLength": 699052,
+            "pattern": "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$"
+          }
+        },
+        "required": [
+          "rootId",
+          "path",
+          "data"
+        ],
+        "additionalProperties": false
+      },
+      "output": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "$ref": "#/definitions/receipt"
+      }
+    },
+    "filesystem.files.replace": {
+      "input": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "rootId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "path": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255,
+              "pattern": "^(?!\\.{1,2}$)(?![A-Za-z]:)[^/\\\\\\u0000-\\u001f:]+$"
+            },
+            "maxItems": 128,
+            "minItems": 1
+          },
+          "data": {
+            "type": "string",
+            "maxLength": 699052,
+            "pattern": "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$"
+          }
+        },
+        "required": [
+          "rootId",
+          "path",
+          "data"
+        ],
+        "additionalProperties": false
+      },
+      "output": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "$ref": "#/definitions/receipt"
+      }
+    },
+    "filesystem.files.append": {
+      "input": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "rootId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "path": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255,
+              "pattern": "^(?!\\.{1,2}$)(?![A-Za-z]:)[^/\\\\\\u0000-\\u001f:]+$"
+            },
+            "maxItems": 128,
+            "minItems": 1
+          },
+          "data": {
+            "type": "string",
+            "maxLength": 699052,
+            "pattern": "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$"
+          }
+        },
+        "required": [
+          "rootId",
+          "path",
+          "data"
+        ],
+        "additionalProperties": false
+      },
+      "output": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "$ref": "#/definitions/receipt"
+      }
+    },
+    "filesystem.files.writeAt": {
+      "input": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "rootId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "path": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255,
+              "pattern": "^(?!\\.{1,2}$)(?![A-Za-z]:)[^/\\\\\\u0000-\\u001f:]+$"
+            },
+            "maxItems": 128,
+            "minItems": 1
+          },
+          "offset": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]{0,19})$"
+          },
+          "data": {
+            "type": "string",
+            "maxLength": 699052,
+            "pattern": "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$"
+          }
+        },
+        "required": [
+          "rootId",
+          "path",
+          "offset",
+          "data"
+        ],
+        "additionalProperties": false
+      },
+      "output": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "$ref": "#/definitions/receipt"
+      }
+    },
+    "filesystem.files.delete": {
+      "input": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "rootId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "path": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255,
+              "pattern": "^(?!\\.{1,2}$)(?![A-Za-z]:)[^/\\\\\\u0000-\\u001f:]+$"
+            },
+            "maxItems": 128,
+            "minItems": 1
+          }
+        },
+        "required": [
+          "rootId",
+          "path"
+        ],
+        "additionalProperties": false
+      },
+      "output": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "$ref": "#/definitions/receipt"
+      }
+    },
+    "filesystem.directories.create": {
+      "input": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "rootId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "path": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255,
+              "pattern": "^(?!\\.{1,2}$)(?![A-Za-z]:)[^/\\\\\\u0000-\\u001f:]+$"
+            },
+            "maxItems": 128,
+            "minItems": 1
+          }
+        },
+        "required": [
+          "rootId",
+          "path"
+        ],
+        "additionalProperties": false
+      },
+      "output": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "$ref": "#/definitions/receipt"
+      }
+    },
+    "filesystem.directories.delete": {
+      "input": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "rootId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "path": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255,
+              "pattern": "^(?!\\.{1,2}$)(?![A-Za-z]:)[^/\\\\\\u0000-\\u001f:]+$"
+            },
+            "maxItems": 128,
+            "minItems": 1
+          }
+        },
+        "required": [
+          "rootId",
+          "path"
+        ],
+        "additionalProperties": false
+      },
+      "output": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "$ref": "#/definitions/receipt"
+      }
+    },
+    "filesystem.entries.rename": {
+      "input": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "rootId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "source": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255,
+              "pattern": "^(?!\\.{1,2}$)(?![A-Za-z]:)[^/\\\\\\u0000-\\u001f:]+$"
+            },
+            "maxItems": 128,
+            "minItems": 1
+          },
+          "destination": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255,
+              "pattern": "^(?!\\.{1,2}$)(?![A-Za-z]:)[^/\\\\\\u0000-\\u001f:]+$"
+            },
+            "maxItems": 128,
+            "minItems": 1
+          }
+        },
+        "required": [
+          "rootId",
+          "source",
+          "destination"
+        ],
+        "additionalProperties": false
+      },
+      "output": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "$ref": "#/definitions/receipt"
+      }
+    },
+    "filesystem.uploads.begin": {
+      "input": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "rootId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "path": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255,
+              "pattern": "^(?!\\.{1,2}$)(?![A-Za-z]:)[^/\\\\\\u0000-\\u001f:]+$"
+            },
+            "maxItems": 128,
+            "minItems": 1
+          },
+          "transferId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "disposition": {
+            "enum": [
+              "create",
+              "replace"
+            ]
+          },
+          "size": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]{0,19})$"
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          }
+        },
+        "required": [
+          "rootId",
+          "path",
+          "transferId",
+          "disposition",
+          "size",
+          "sha256"
+        ],
+        "additionalProperties": false
+      },
+      "output": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "$ref": "#/definitions/receipt"
+      }
+    },
+    "filesystem.uploads.get": {
+      "input": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "rootId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "transferId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "required": [
+          "rootId",
+          "transferId"
+        ],
+        "additionalProperties": false
+      },
+      "output": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "$ref": "#/definitions/upload"
+      }
+    },
+    "filesystem.uploads.commit": {
+      "input": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "rootId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "transferId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "required": [
+          "rootId",
+          "transferId"
+        ],
+        "additionalProperties": false
+      },
+      "output": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "$ref": "#/definitions/receipt"
+      }
+    },
+    "filesystem.uploads.abort": {
+      "input": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "rootId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "transferId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "required": [
+          "rootId",
+          "transferId"
+        ],
+        "additionalProperties": false
+      },
+      "output": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "$ref": "#/definitions/receipt"
+      }
+    },
+    "filesystem.uploads.chunk": {
+      "input": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "rootId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "transferId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "offset": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]{0,19})$"
+          },
+          "data": {
+            "type": "string",
+            "maxLength": 699052,
+            "pattern": "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$"
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          }
+        },
+        "required": [
+          "rootId",
+          "transferId",
+          "offset",
+          "data",
+          "sha256"
+        ],
+        "additionalProperties": false
+      },
+      "output": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "$ref": "#/definitions/upload"
+      }
+    }
+  },
+  "definitions": {
+    "coverage": {
+      "type": "object",
+      "properties": {
+        "complete": {
+          "type": "boolean"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        }
+      },
+      "required": [
+        "complete"
+      ],
+      "additionalProperties": false
+    },
+    "root": {
+      "type": "object",
+      "properties": {
+        "rootId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "mode": {
+          "enum": [
+            "read-only",
+            "read-write"
+          ]
+        },
+        "operations": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "filesystem.roots.list",
+              "filesystem.entries.list",
+              "filesystem.entries.get",
+              "filesystem.content.get",
+              "filesystem.files.create",
+              "filesystem.files.replace",
+              "filesystem.files.append",
+              "filesystem.files.writeAt",
+              "filesystem.files.delete",
+              "filesystem.directories.create",
+              "filesystem.directories.delete",
+              "filesystem.entries.rename",
+              "filesystem.uploads.begin",
+              "filesystem.uploads.get",
+              "filesystem.uploads.commit",
+              "filesystem.uploads.abort",
+              "filesystem.uploads.chunk"
+            ]
+          },
+          "maxItems": 17,
+          "uniqueItems": true
+        },
+        "capabilities": {
+          "type": "object",
+          "properties": {
+            "nameComparison": {
+              "enum": [
+                "sensitive",
+                "insensitive",
+                "provider"
+              ]
+            },
+            "directories": {
+              "enum": [
+                "real",
+                "virtual"
+              ]
+            },
+            "persistentEmptyDirectories": {
+              "type": "boolean"
+            },
+            "emptyOnlyDelete": {
+              "type": "boolean"
+            },
+            "renameKinds": {
+              "type": "array",
+              "items": {
+                "enum": [
+                  "file",
+                  "directory"
+                ]
+              },
+              "maxItems": 2,
+              "uniqueItems": true
+            },
+            "atomicRename": {
+              "type": "boolean"
+            },
+            "atomicReplace": {
+              "type": "boolean"
+            },
+            "versionPinnedReads": {
+              "type": "boolean"
+            },
+            "uploadDispositions": {
+              "type": "array",
+              "items": {
+                "enum": [
+                  "create",
+                  "replace"
+                ]
+              },
+              "maxItems": 2,
+              "uniqueItems": true
+            },
+            "resumeLifetimeMs": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 86400000
+            },
+            "restartSurvival": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "nameComparison",
+            "directories",
+            "persistentEmptyDirectories",
+            "emptyOnlyDelete",
+            "renameKinds",
+            "atomicRename",
+            "atomicReplace",
+            "versionPinnedReads",
+            "uploadDispositions",
+            "resumeLifetimeMs",
+            "restartSurvival"
+          ],
+          "additionalProperties": false
+        },
+        "limits": {
+          "type": "object",
+          "properties": {
+            "inlineBytes": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 524288
+            },
+            "chunkBytes": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 524288
+            },
+            "maxObjectBytes": {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]{0,19})$"
+            }
+          },
+          "required": [
+            "inlineBytes",
+            "chunkBytes",
+            "maxObjectBytes"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "rootId",
+        "name",
+        "mode",
+        "operations",
+        "capabilities",
+        "limits"
+      ],
+      "additionalProperties": false
+    },
+    "entry": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "pattern": "^(?!\\.{1,2}$)(?![A-Za-z]:)[^/\\\\\\u0000-\\u001f:]+$"
+          },
+          "maxItems": 128
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "kind": {
+          "enum": [
+            "file",
+            "directory"
+          ]
+        },
+        "modifiedAt": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(?:\\.\\d{1,9})?Z$"
+            }
+          ]
+        },
+        "size": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]{0,19})$"
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        }
+      },
+      "required": [
+        "path",
+        "name",
+        "kind",
+        "modifiedAt"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "file"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "size"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "size"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "content": {
+      "type": "object",
+      "properties": {
+        "offset": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]{0,19})$"
+        },
+        "data": {
+          "type": "string",
+          "maxLength": 699052,
+          "pattern": "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$"
+        },
+        "byteCount": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 524288
+        },
+        "size": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]{0,19})$"
+        },
+        "eof": {
+          "type": "boolean"
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        }
+      },
+      "required": [
+        "offset",
+        "data",
+        "byteCount",
+        "size",
+        "eof"
+      ],
+      "additionalProperties": false
+    },
+    "receipt": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "enum": [
+            "accepted",
+            "rejected",
+            "uncertain"
+          ]
+        },
+        "resourceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "code": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        }
+      },
+      "required": [
+        "status"
+      ],
+      "additionalProperties": false
+    },
+    "upload": {
+      "type": "object",
+      "properties": {
+        "transferId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "state": {
+          "enum": [
+            "staging",
+            "committed",
+            "aborted"
+          ]
+        },
+        "nextOffset": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]{0,19})$"
+        },
+        "chunkBytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 524288
+        },
+        "expiresAt": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(?:\\.\\d{1,9})?Z$"
+        }
+      },
+      "required": [
+        "transferId",
+        "state",
+        "nextOffset",
+        "chunkBytes",
+        "expiresAt"
+      ],
+      "additionalProperties": false
+    }
+  }
+}
