@@ -17,9 +17,12 @@
 
 namespace linux_folder {
 
-[[noreturn]] inline void unavailable() {
-    throw std::runtime_error("Folder settings unavailable");
-}
+class FolderUnavailable : public std::runtime_error {
+public:
+    FolderUnavailable() : std::runtime_error("Folder settings unavailable") {}
+};
+
+[[noreturn]] inline void unavailable() { throw FolderUnavailable(); }
 
 inline std::string hex(const unsigned char* bytes, size_t count) {
     constexpr char digits[] = "0123456789abcdef";
@@ -56,7 +59,7 @@ inline std::string stable_identity(const Identity& identity) {
     static const std::string boot = boot_id();
     // Mount IDs are kernel-instance identifiers. A different boot or mount
     // forces reselection instead of inheriting authority from recycled IDs.
-    return boot + ":" + std::to_string(identity.mount) + ":" + object_key(identity);
+    return boot + ":" + std::to_string(identity.unique_mount) + ":" + object_key(identity);
 }
 
 inline std::string_view object_part(std::string_view identity) {
@@ -101,7 +104,7 @@ inline OpenFolder open_path(const std::string& path, bool private_inspection, si
     Binding binding{path, {}};
     for (size_t i = 0; i < observed.chain.size(); ++i) {
         const auto& identity = observed.chain[i];
-        if (!private_inspection && i > anchor_depth && identity.mount != observed.chain[i - 1].mount) unavailable();
+        if (!private_inspection && i > anchor_depth && identity.unique_mount != observed.chain[i - 1].unique_mount) unavailable();
         binding.chain.push_back(stable_identity(identity));
     }
     return {std::move(observed.descriptor), std::move(binding)};
@@ -246,7 +249,7 @@ class FolderHost {
             try {
                 auto child = walker.child_directory(folder.descriptor, name);
                 const auto identity = inspect(child);
-                if (parent.mount != identity.mount) continue;
+                if (parent.unique_mount != identity.unique_mount) continue;
                 auto binding = folder.binding;
                 binding.chain.push_back(stable_identity(identity));
                 if (!hidden(binding)) result.push_back({name, binding.chain.back(), selectable(binding)});
@@ -271,6 +274,27 @@ public:
         }
     }
 
+    OpenFolder publication_root(const Binding& binding) const {
+        if (closed_) unavailable();
+        validate_policy();
+        auto folder = reopen(binding);
+        if (!selectable(folder.binding)) unavailable();
+        return folder;
+    }
+
+    OpenFolder publication_staging(const std::string& path) const {
+        if (closed_) unavailable();
+        validate_policy();
+        const auto approved = std::ranges::find_if(private_, [&](const auto& entry) { return entry.path == path; });
+        if (approved == private_.end()) unavailable();
+        auto stage = open_path(path, true);
+        if (stage.binding.chain != approved->chain) unavailable();
+        struct stat status {};
+        if (::fstat(stage.descriptor.get(), &status) < 0 || !S_ISDIR(status.st_mode) ||
+            status.st_uid != ::geteuid() || (status.st_mode & 07777) != 0700) unavailable();
+        return stage;
+    }
+
     Location open(const std::string& key, const std::optional<Binding>& current) {
         if (closed_ || drafts_.size() >= 128 || drafts_.count(key)) unavailable();
         validate_policy();
@@ -285,7 +309,11 @@ public:
         return location;
     }
 
-    Page browse(const std::string& key, const std::string& location, const std::optional<std::string>& cursor) {
+    struct NoBrowseHook { void operator()() const {} };
+
+    template <typename BeforeRelease = NoBrowseHook>
+    Page browse(const std::string& key, const std::string& location, const std::optional<std::string>& cursor,
+                BeforeRelease before_release = {}) {
         validate_policy();
         auto& draft = drafts_.at(key);
         const auto observed = draft.locations.at(location);
@@ -299,7 +327,6 @@ public:
             page.name = leaf_name(folder->binding.path);
             page.path = folder->binding.path;
             page.parent = observed.parent;
-            if (selectable(folder->binding)) page.selection = observe(draft, folder->binding, "", true);
         }
         std::shared_ptr<const std::vector<Listed>> listed;
         size_t offset = 0;
@@ -313,26 +340,47 @@ public:
         } else {
             std::vector<Listed> roots;
             for (size_t i = 0; i < roots_.size(); ++i) {
-                const auto root = reopen(roots_[i]).binding;
-                roots.push_back({leaf_name(root.path), "", selectable(root), i});
+                try {
+                    const auto root = reopen(roots_[i]).binding;
+                    roots.push_back({leaf_name(root.path), "", selectable(root), i});
+                } catch (const FolderUnavailable&) {
+                    continue;
+                } catch (const std::system_error&) {
+                    continue;
+                }
             }
             listed = std::make_shared<const std::vector<Listed>>(std::move(roots));
         }
         const auto end = std::min(offset + page_size, listed->size());
-        for (size_t index = offset; index < end; ++index) {
-            const auto& child = (*listed)[index];
-            auto binding = folder ? folder->binding : roots_[child.root_index];
-            if (folder) {
-                if (binding.path != "/") binding.path += '/';
-                binding.path += child.name;
-                binding.chain.push_back(child.identity);
+        before_release();
+        try {
+            if (folder && selectable(folder->binding)) page.selection = observe(draft, folder->binding, "", true);
+            for (size_t index = offset; index < end; ++index) {
+                const auto& child = (*listed)[index];
+                auto binding = folder ? folder->binding : roots_[child.root_index];
+                if (folder) {
+                    if (binding.path != "/") binding.path += '/';
+                    binding.path += child.name;
+                    binding.chain.push_back(child.identity);
+                } else {
+                    try { reopen(binding); }
+                    catch (const FolderUnavailable&) { continue; }
+                    catch (const std::system_error&) { continue; }
+                }
+                page.children.push_back({child.name, observe(draft, std::move(binding), location), child.selectable});
             }
-            page.children.push_back({child.name, observe(draft, std::move(binding), location), child.selectable});
-        }
-        if (end < listed->size()) {
-            if (draft.cursors.size() >= 16) unavailable();
-            page.next_cursor = token();
-            draft.cursors.emplace(*page.next_cursor, Cursor{location, std::move(listed), end});
+            if (end < listed->size()) {
+                if (draft.cursors.size() >= 16) unavailable();
+                page.next_cursor = token();
+                draft.cursors.emplace(*page.next_cursor, Cursor{location, std::move(listed), end});
+            }
+            validate_policy();
+            if (folder) reopen(observed.binding);
+        } catch (...) {
+            if (page.selection) draft.locations.erase(*page.selection);
+            for (const auto& child : page.children) draft.locations.erase(child.location);
+            if (page.next_cursor) draft.cursors.erase(*page.next_cursor);
+            throw;
         }
         return page;
     }

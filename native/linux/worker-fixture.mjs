@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
-import { copyFile, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { createHash, randomBytes } from "node:crypto";
+import { copyFile, mkdir, mkdtemp, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -11,7 +11,7 @@ try {
   const installation = join(scratch, "installation");
   const native = join(installation, "native");
   await mkdir(join(native, "modules"), { recursive: true });
-  for (const file of ["client.ts", "worker.ts", "load.ts", "folder-settings.ts"]) {
+  for (const file of ["client.ts", "worker.ts", "load.ts", "folder-settings.ts", "inline-publication.ts", "publication-recovery.ts"]) {
     await copyFile(new URL("../" + file, import.meta.url), join(native, file));
   }
   const bytes = await readFile(addon);
@@ -26,7 +26,13 @@ try {
   const { spawnNativeFolderWorker } = await import(pathToFileURL(join(native, "client.ts")));
   const { nativeFolderSettings } = await import(pathToFileURL(join(native, "folder-settings.ts")));
 
+  await mkdir(join(native, "windows"));
+  await copyFile(new URL("../windows/publication.ts", import.meta.url), join(native, "windows", "publication.ts"));
+  const { publishInline } = await import(pathToFileURL(join(native, "inline-publication.ts")));
+  const { folderPublicationRecovery } = await import(pathToFileURL(join(native, "publication-recovery.ts")));
   const root = join(scratch, "root");
+  const staging = join(scratch, "staging");
+  await mkdir(staging, { mode: 0o700 });
   const parent = join(root, "parent");
   const privatePath = join(root, "private-ancestor", "secret");
   const project = join(parent, "project");
@@ -35,7 +41,7 @@ try {
   await symlink(project, join(root, "shortcut"), "dir");
   for (let index = 0; index < 55; index++) await mkdir(join(root, "sibling-" + index.toString().padStart(2, "0")));
 
-  const options = { roots: [root], privatePaths: [privatePath] };
+  const options = { roots: [root], privatePaths: [privatePath, staging], stagingPath: staging };
   worker = await spawnNativeFolderWorker(options);
   let settings = nativeFolderSettings(worker);
   let draft = new AbortController();
@@ -64,11 +70,51 @@ try {
   const result = await settings.prepare({ selection: projectPage.selection, allowWrite: false, signal: draft.signal });
   const binding = JSON.parse(JSON.stringify(result.binding));
   assert.equal(binding.path, project);
+  const makeContext = (checkAccess = async () => {}) => ({
+    connection: { credentials: binding, managedFolder: { rootId: "root", allowWrite: true } },
+    signal: new AbortController().signal, publicationId: randomBytes(32).toString("hex"), checkAccess,
+  });
+  const create = { rootId: "root", path: ["report.txt"], data: Buffer.from("published").toString("base64") };
+  const denied = makeContext(async () => { throw Error("Access denied"); });
+  await assert.rejects(publishInline(worker, "create", create, denied), /Access denied/);
+  await assert.rejects(stat(join(project, "report.txt")), { code: "ENOENT" });
+
+  const publishing = makeContext();
+  const lostReply = { ...worker, async invoke(operation, input) {
+    const value = await worker.invoke(operation, input);
+    if (operation === "publication.publish") throw Error("Lost response after native rename");
+    return value;
+  }};
+  await assert.rejects(publishInline(lostReply, "create", create, publishing), /outcome unavailable/);
+  assert.equal(await readFile(join(project, "report.txt"), "utf8"), "published");
+  const observed = await stat(join(project, "report.txt"), { bigint: true });
+  await assert.rejects(publishInline(worker, "create", create, makeContext()), { code: "conflict" });
+  await assert.rejects(publishInline(worker, "replace", create, makeContext()), { code: "source_unavailable" });
+
+  const interrupted = makeContext();
+  await worker.invoke("publication.prepare", {
+    currentBinding: binding, publicationId: interrupted.publicationId, disposition: "create",
+    path: ["interrupted.txt"], data: Buffer.from("unpublished"),
+  });
   result.release();
   draft.abort();
   await worker.close();
+  const recover = folderPublicationRecovery(options);
+  const proof = context => ({ publicationId: context.publicationId, currentBinding: binding });
+  // Force the recovery worker to prove completion from the destination inode.
+  await rm(join(staging, "completed-" + publishing.publicationId));
+  assert.equal(await recover(proof(publishing)), "completed");
+  assert.equal(await recover(proof(publishing)), "completed");
+  assert.equal((await stat(join(project, "report.txt"), { bigint: true })).ino, observed.ino);
+  assert.equal(await recover(proof(interrupted)), "fenced");
+  assert.equal(await recover(proof(interrupted)), "fenced");
+  assert.equal(await recover(proof(denied)), "fenced");
+  await assert.rejects(stat(join(project, "interrupted.txt")), { code: "ENOENT" });
 
   worker = await spawnNativeFolderWorker(options);
+  await assert.rejects(publishInline(worker, "create", create, publishing), { code: "source_unavailable" });
+  await assert.rejects(publishInline(worker, "create", { ...create, path: ["interrupted.txt"] }, interrupted),
+    { code: "source_unavailable" });
   settings = nativeFolderSettings(worker);
   draft = new AbortController();
   const reopened = await settings.open({ signal: draft.signal, currentBinding: binding });

@@ -1,4 +1,5 @@
-#include "walker.h"
+#include "folder_host.h"
+#include <sys/mount.h>
 
 #include <cassert>
 #include <cstdlib>
@@ -20,7 +21,7 @@ void rejected(const std::function<void()>& operation, int code) {
 }
 
 int main(int argc, char** argv) {
-    assert(argc == 2 || argc == 4);
+    assert(argc == 2 || argc == 4 || (argc == 3 && std::string(argv[2]) == "--mount-replacement"));
     auto pattern = fs::canonical(argv[1]).string() + "/linux-folder-walker-XXXXXX";
     const auto* scratch = ::mkdtemp(pattern.data());
     assert(scratch);
@@ -56,6 +57,47 @@ int main(int argc, char** argv) {
         rejected([&] { service.anchor(argv[2]); }, ENOTSUP);
         const auto whole = service.anchor(argv[3]);
         assert(linux_folder::inspect(whole).same_object(linux_folder::inspect(filesystem_root)));
+    }
+
+    fs::create_directories(directory / "healthy" / "inside");
+    fs::create_directory(directory / "missing");
+    linux_folder::FolderHost host({(directory / "healthy").string(), (directory / "missing").string()},
+                                 {(directory / "renamed").string()});
+    const auto location = host.open("draft", {}).token;
+    fs::remove(directory / "missing");
+    const auto places = host.browse("draft", location, {});
+    assert(places.children.size() == 1 && places.children.front().name == "healthy");
+    bool changed = false;
+    try {
+        host.browse("draft", places.children.front().location, {}, [&] {
+            fs::rename(directory / "healthy", directory / "moved");
+            fs::create_directory(directory / "healthy");
+            changed = true;
+        });
+        std::abort();
+    } catch (const linux_folder::FolderUnavailable&) { assert(changed); }
+
+    if (argc == 3) {
+        const auto source = directory / "source";
+        const auto alias = directory / "whole";
+        fs::create_directory(source);
+        fs::create_directory(alias);
+        assert(::mount("tmpfs", source.c_str(), "tmpfs", 0, "size=1m") == 0);
+        const auto observe_mount = [&] {
+            auto descriptor = linux_folder::Descriptor(::open(alias.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC));
+            const auto identity = linux_folder::inspect(descriptor);
+            linux_folder::require_whole_mount(identity);
+            return identity;
+        };
+        assert(::mount(source.c_str(), alias.c_str(), nullptr, MS_BIND, nullptr) == 0);
+        const auto original = observe_mount();
+        assert(::umount(alias.c_str()) == 0);
+        assert(::mount(source.c_str(), alias.c_str(), nullptr, MS_BIND, nullptr) == 0);
+        const auto replacement = observe_mount();
+        assert(original.same_object(replacement));
+        assert(original.unique_mount != replacement.unique_mount);
+        assert(::umount(alias.c_str()) == 0);
+        assert(::umount(source.c_str()) == 0);
     }
 
     std::cout << "Linux anchored directory containment checks passed\n";

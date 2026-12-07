@@ -13,7 +13,6 @@
 #include <cstdint>
 #include <fstream>
 #include <sstream>
-#include <unordered_set>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -45,6 +44,7 @@ private:
 
 struct Identity {
     std::uint64_t mount;
+    std::uint64_t unique_mount;
     std::uint32_t major;
     std::uint32_t minor;
     std::uint64_t inode;
@@ -68,8 +68,15 @@ inline Identity inspect(const Descriptor& descriptor) {
         throw std::system_error(errno, std::generic_category());
     if ((value.stx_mask & required) != required || !value.stx_ino || !value.stx_mnt_id)
         throw std::system_error(ENOTSUP, std::generic_category());
-    return {value.stx_mnt_id, value.stx_dev_major, value.stx_dev_minor, value.stx_ino,
-            value.stx_btime.tv_sec, value.stx_btime.tv_nsec};
+    // Linux UAPI STATX_MNT_ID_UNIQUE, available even with older build headers.
+    constexpr unsigned unique_mount = 0x00004000;
+    struct statx unique {};
+    if (::syscall(SYS_statx, descriptor.get(), "", AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW,
+                  unique_mount, &unique) < 0 ||
+        !(unique.stx_mask & unique_mount) || !unique.stx_mnt_id)
+        throw std::system_error(ENOTSUP, std::generic_category());
+    return {value.stx_mnt_id, unique.stx_mnt_id, value.stx_dev_major, value.stx_dev_minor,
+            value.stx_ino, value.stx_btime.tv_sec, value.stx_btime.tv_nsec};
 }
 
 inline void require_supported_filesystem(const Descriptor& descriptor) {
@@ -97,30 +104,23 @@ inline Descriptor open_component(const Descriptor& parent, const std::string& co
     return Descriptor(static_cast<int>(::syscall(SYS_openat2, parent.get(), component.c_str(), &how, sizeof(how))));
 }
 
-class WholeMounts {
-public:
-    WholeMounts() {
-        std::ifstream table("/proc/self/mountinfo");
-        if (!table) throw std::system_error(ENOTSUP, std::generic_category());
-        std::string line;
-        while (std::getline(table, line)) {
-            std::istringstream record(line);
-            std::uint64_t mount, parent;
-            std::string device, root;
-            if (!(record >> mount >> parent >> device >> root))
-                throw std::system_error(ENOTSUP, std::generic_category());
-            if (root == "/") whole_.insert(mount);
-        }
-        if (!table.eof()) throw std::system_error(ENOTSUP, std::generic_category());
+// Read the mount namespace only after opening the descriptor. The descriptor
+// pins the mount while its ordinary ID is resolved against mountinfo.
+inline void require_whole_mount(const Identity& identity) {
+    std::ifstream table("/proc/self/mountinfo");
+    if (!table) throw std::system_error(ENOTSUP, std::generic_category());
+    std::string line;
+    while (std::getline(table, line)) {
+        std::istringstream record(line);
+        std::uint64_t mount, parent;
+        std::string device, root;
+        if (!(record >> mount >> parent >> device >> root)) break;
+        if (mount != identity.mount) continue;
+        if (root == "/" && device == std::to_string(identity.major) + ":" + std::to_string(identity.minor)) return;
+        break;
     }
-
-    void require(std::uint64_t mount) const {
-        if (!whole_.contains(mount)) throw std::system_error(ENOTSUP, std::generic_category());
-    }
-
-private:
-    std::unordered_set<std::uint64_t> whole_;
-};
+    throw std::system_error(ENOTSUP, std::generic_category());
+}
 
 struct OpenChain {
     Descriptor descriptor;
@@ -139,10 +139,9 @@ public:
     OpenChain open_chain(const std::string& absolute, bool directory = true) const {
         if (absolute.empty() || absolute.front() != '/' || absolute.size() >= 4096)
             throw std::system_error(EINVAL, std::generic_category());
-        const WholeMounts mounts;
         Descriptor current(::open("/", O_PATH | O_DIRECTORY | O_CLOEXEC));
         std::vector<Identity> chain{inspect(current)};
-        mounts.require(chain.back().mount);
+        require_whole_mount(chain.back());
         reject_private(chain.back());
         if (absolute != "/") {
             for (std::size_t offset = 1; ; ) {
@@ -151,7 +150,7 @@ public:
                 const auto last = slash == std::string::npos;
                 auto child = open_component(current, absolute.substr(offset, slash - offset), !last || directory, false);
                 const auto identity = inspect(child);
-                mounts.require(identity.mount);
+                if (identity.unique_mount != chain.back().unique_mount) require_whole_mount(identity);
                 reject_private(identity);
                 chain.push_back(identity);
                 current = std::move(child);
@@ -172,7 +171,7 @@ public:
         reject_private(origin);
         auto child = open_component(parent, component, true, true);
         const auto identity = inspect(child);
-        if (identity.mount != origin.mount)
+        if (identity.unique_mount != origin.unique_mount)
             throw std::system_error(EXDEV, std::generic_category());
         reject_private(identity);
         return child;
