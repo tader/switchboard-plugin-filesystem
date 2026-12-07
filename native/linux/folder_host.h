@@ -268,9 +268,14 @@ public:
         if (roots.empty() || private_paths.empty()) unavailable();
         for (const auto& path : private_paths) private_.push_back(open_path(path, true).binding);
         for (const auto& path : roots) {
-            auto root = open_path(path, false, components(path, false).size()).binding;
-            if (hidden(root)) unavailable();
-            roots_.push_back(std::move(root));
+            try {
+                auto root = open_path(path, false, components(path, false).size()).binding;
+                if (!hidden(root)) roots_.push_back(std::move(root));
+            } catch (const FolderUnavailable&) {
+                continue;
+            } catch (const std::system_error&) {
+                continue;
+            }
         }
     }
 

@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
-import { copyFile, mkdir, mkdtemp, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, chown, copyFile, mkdir, mkdtemp, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const addon = resolve(process.argv[2]);
 const scratch = await mkdtemp(join(process.cwd(), ".linux-folder-worker-"));
 let worker;
+const previousMask = process.umask(0o027);
 try {
   const installation = join(scratch, "installation");
   const native = join(installation, "native");
@@ -24,6 +25,7 @@ try {
     }],
   }));
   const { spawnNativeFolderWorker } = await import(pathToFileURL(join(native, "client.ts")));
+  await assert.rejects(spawnNativeFolderWorker({ roots: [scratch], privatePaths: [join(scratch, "absent-private")] }));
   const { nativeFolderSettings } = await import(pathToFileURL(join(native, "folder-settings.ts")));
 
   await mkdir(join(native, "windows"));
@@ -38,10 +40,15 @@ try {
   const project = join(parent, "project");
   await mkdir(privatePath, { recursive: true });
   await mkdir(project, { recursive: true });
+  const primaryGroup = process.getegid();
+  const destinationGroup = process.getgroups().find(group => group !== primaryGroup) ??
+    (process.geteuid() === 0 ? primaryGroup + 1 : primaryGroup);
+  await chown(project, process.geteuid(), destinationGroup);
+  await chmod(project, 0o2770);
   await symlink(project, join(root, "shortcut"), "dir");
   for (let index = 0; index < 55; index++) await mkdir(join(root, "sibling-" + index.toString().padStart(2, "0")));
 
-  const options = { roots: [root], privatePaths: [privatePath, staging], stagingPath: staging };
+  const options = { roots: [join(scratch, "absent-public-root"), root], privatePaths: [privatePath, staging], stagingPath: staging };
   worker = await spawnNativeFolderWorker(options);
   let settings = nativeFolderSettings(worker);
   let draft = new AbortController();
@@ -88,6 +95,8 @@ try {
   await assert.rejects(publishInline(lostReply, "create", create, publishing), /outcome unavailable/);
   assert.equal(await readFile(join(project, "report.txt"), "utf8"), "published");
   const observed = await stat(join(project, "report.txt"), { bigint: true });
+  assert.equal(observed.mode & 0o777n, 0o640n);
+  assert.equal(observed.gid, BigInt(destinationGroup));
   await assert.rejects(publishInline(worker, "create", create, makeContext()), { code: "conflict" });
   await assert.rejects(publishInline(worker, "replace", create, makeContext()), { code: "source_unavailable" });
 
@@ -109,6 +118,11 @@ try {
   assert.equal(await recover(proof(interrupted)), "fenced");
   assert.equal(await recover(proof(interrupted)), "fenced");
   assert.equal(await recover(proof(denied)), "fenced");
+  for (const context of [interrupted, denied]) {
+    assert.equal((await stat(join(staging, "fence-confirmed-" + context.publicationId))).size > 0, true);
+    await assert.rejects(stat(join(staging, "fenced-" + context.publicationId)), { code: "ENOENT" });
+    await assert.rejects(stat(join(staging, "stage-" + context.publicationId)), { code: "ENOENT" });
+  }
   await assert.rejects(stat(join(project, "interrupted.txt")), { code: "ENOENT" });
 
   worker = await spawnNativeFolderWorker(options);
@@ -133,5 +147,6 @@ try {
   console.log("Linux Node-API worker folder settings checks passed");
 } finally {
   if (worker) await worker.close();
+  process.umask(previousMask);
   await rm(scratch, { recursive: true, force: true });
 }

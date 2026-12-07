@@ -1,4 +1,7 @@
-#include "folder_host.h"
+#include "publication_evidence.h"
+#include <endian.h>
+#include <linux/posix_acl.h>
+#include <linux/posix_acl_xattr.h>
 #include <sys/mount.h>
 
 #include <cassert>
@@ -39,6 +42,24 @@ int main(int argc, char** argv) {
     Walker picker({linux_folder::inspect(private_folder)});
     const auto root = picker.anchor(directory.string());
     const auto eligible = picker.child_directory(root, "eligible");
+    const auto acl_directory = linux_folder::open_directory(eligible);
+    struct DefaultAcl {
+        posix_acl_xattr_header header;
+        posix_acl_xattr_entry entries[3];
+    };
+    const auto unused = htole32(static_cast<std::uint32_t>(ACL_UNDEFINED_ID));
+    const DefaultAcl acl{{htole32(POSIX_ACL_XATTR_VERSION)}, {
+        {htole16(ACL_USER_OBJ), htole16(7), unused},
+        {htole16(ACL_GROUP_OBJ), htole16(5), unused},
+        {htole16(ACL_OTHER), htole16(0), unused},
+    }};
+    assert(::fsetxattr(acl_directory.get(), "system.posix_acl_default", &acl, sizeof(acl), 0) == 0);
+    try {
+        linux_folder::require_no_acl(acl_directory, true);
+        std::abort();
+    } catch (const linux_folder::FolderUnavailable&) {}
+    assert(::fremovexattr(acl_directory.get(), "system.posix_acl_default") == 0);
+
     auto child = picker.child_directory(eligible, "child");
     assert(linux_folder::inspect(child).mount == linux_folder::inspect(root).mount);
     rejected([&] { picker.child_directory(root, ".."); }, EINVAL);

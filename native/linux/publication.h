@@ -55,6 +55,49 @@ class InlinePublication {
         return ::syscall(SYS_renameat2, from.get(), source.c_str(), to.get(), target.c_str(), RENAME_NOREPLACE);
     }
 
+    static void persist_terminal(const Descriptor& directory, const std::string& name, const std::string& file) {
+        const auto temporary = "marker-" + token();
+        persist_evidence(directory, temporary, file);
+        if (rename_exclusive(directory, temporary, directory, name) < 0) {
+            const int error = errno;
+            ::unlinkat(directory.get(), temporary.c_str(), 0);
+            if (error != EEXIST) unavailable();
+            const auto existing = read_evidence(directory, name);
+            if (!existing || *existing != file) unavailable();
+        }
+        sync_directory(directory);
+    }
+
+    static gid_t creation_group(const Descriptor& parent) {
+        struct stat status {};
+        if (::fstat(parent.get(), &status) < 0) unavailable();
+        return (status.st_mode & S_ISGID) ? status.st_gid : ::getegid();
+    }
+
+    static mode_t creation_mode() {
+        // Do not change the process-global umask from a Node worker thread.
+        std::ifstream status("/proc/thread-self/status");
+        std::string line;
+        while (std::getline(status, line)) {
+            if (!line.starts_with("Umask:")) continue;
+            std::istringstream input(line.substr(6));
+            std::string value;
+            unsigned mask = 0;
+            if (!(input >> value) || value.size() != 4) unavailable();
+            const auto parsed = std::from_chars(value.data(), value.data() + value.size(), mask, 8);
+            if (parsed.ec != std::errc() || parsed.ptr != value.data() + value.size() || mask > 0777) unavailable();
+            return 0666 & ~mask;
+        }
+        unavailable();
+    }
+
+    static void reclaim_fenced(const Descriptor& directory, const std::string& stage, const std::string& identity) {
+        if (linked_identity(directory, stage, identity)) {
+            if (::unlinkat(directory.get(), stage.c_str(), 0) < 0 && errno != ENOENT) unavailable();
+            sync_directory(directory);
+        }
+    }
+
     RecoveryOutcome reconcile(const std::string& id, const Binding& root) const {
         validate_id(id);
         if (root.chain.empty()) return RecoveryOutcome::unresolved;
@@ -73,10 +116,17 @@ class InlinePublication {
         }
         const auto stage = "stage-" + id;
         const auto fenced = "fenced-" + id;
+        const auto terminal = "fence-confirmed-" + id;
+        if (const auto done = read_evidence(directory, terminal); done && *done == proof.staged_file) {
+            reclaim_fenced(directory, fenced, proof.staged_file);
+            return RecoveryOutcome::fenced;
+        }
         if (linked_identity(directory, stage, proof.staged_file))
             rename_exclusive(directory, stage, directory, fenced);
         if (linked_identity(directory, fenced, proof.staged_file)) {
             sync_directory(directory);
+            persist_terminal(directory, terminal, proof.staged_file);
+            reclaim_fenced(directory, fenced, proof.staged_file);
             return RecoveryOutcome::fenced;
         }
 
@@ -84,7 +134,7 @@ class InlinePublication {
         if (!linked_identity(target.descriptor, proof.path.front(), proof.staged_file)) return RecoveryOutcome::unresolved;
         sync_directory(target.descriptor);
         sync_directory(directory);
-        try { persist_evidence(directory, "completed-" + id, proof.staged_file); } catch (...) {}
+        try { persist_terminal(directory, "completed-" + id, proof.staged_file); } catch (...) {}
         return RecoveryOutcome::completed;
     }
 
@@ -110,13 +160,20 @@ public:
         Descriptor file(::openat(directory.get(), stage.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
         if (::fchmod(file.get(), 0600) < 0) unavailable();
         require_no_acl(file);
-        write_bytes(file.get(), content, size);
         const auto file_key = stable_identity(inspect(file));
         if (::fsync(file.get()) < 0 || !linked_identity(directory, stage, file_key)) unavailable();
         const PublicationEvidence evidence{work.binding.chain.back(), root.chain.back(), file_key, root.chain, path};
+        // Journal the verified empty stage before writing any private payload.
         persist_evidence(directory, "evidence-" + id, evidence.encode());
-        prepared_.emplace(id, PreparedCreate{root, path.front(), file_key});
-        return id;
+        try {
+            write_bytes(file.get(), content, size);
+            if (::fsync(file.get()) < 0 || !linked_identity(directory, stage, file_key)) unavailable();
+            prepared_.emplace(id, PreparedCreate{root, path.front(), file_key});
+            return id;
+        } catch (...) {
+            try { reconcile(id, root); } catch (...) { /* Preserve evidence for a later verified cleanup. */ }
+            throw;
+        }
     }
 
     PublicationOutcome publish(const std::string& id) {
@@ -128,16 +185,23 @@ public:
         try {
             auto work = staging();
             auto target = destination(current.root, current.target, inspect(work.descriptor).unique_mount);
-            if (!linked_identity(work.descriptor, stage, current.file)) unavailable();
+            const auto group = creation_group(target.descriptor);
+            auto payload = evidence_file(work.descriptor, stage);
+            if (!payload || stable_identity(inspect(*payload)) != current.file ||
+                ::fchown(payload->get(), -1, group) < 0 || ::fchmod(payload->get(), creation_mode()) < 0 ||
+                ::fsync(payload->get()) < 0) unavailable();
+            auto checked = destination(current.root, current.target, inspect(work.descriptor).unique_mount);
+            if (creation_group(checked.descriptor) != group || !linked_identity(work.descriptor, stage, current.file))
+                unavailable();
             attempted = true;
-            if (rename_exclusive(work.descriptor, stage, target.descriptor, current.target) < 0) {
+            if (rename_exclusive(work.descriptor, stage, checked.descriptor, current.target) < 0) {
                 if (errno != EEXIST) return PublicationOutcome::uncertain;
                 reconcile(id, current.root);
                 return PublicationOutcome::conflict;
             }
-            sync_directory(target.descriptor);
+            sync_directory(checked.descriptor);
             sync_directory(work.descriptor);
-            persist_evidence(work.descriptor, "completed-" + id, current.file);
+            persist_terminal(work.descriptor, "completed-" + id, current.file);
             return PublicationOutcome::accepted;
         } catch (...) {
             if (attempted) return PublicationOutcome::uncertain;
