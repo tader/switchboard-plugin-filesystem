@@ -62,3 +62,17 @@ export async function publishInline(
   if (result.status !== "accepted") throw Error("Native publication outcome unavailable");
   return { status: "accepted" };
 }
+
+export type PublicationRecovery = { state: "completed" | "fenced" | "unresolved" };
+
+/** Recover with the original private binding from the durable core admission. Never replay a publish. */
+export async function reconcileInlinePublication(
+  worker: NativeFolderWorker,
+  request: { publicationId: string; currentBinding: unknown },
+): Promise<PublicationRecovery> {
+  try {
+    const result = await worker.invoke("publication.reconcile", request) as PublicationRecovery;
+    if (result.state === "completed" || result.state === "fenced") return result;
+  } catch { /* Missing worker or native evidence cannot resolve a durable admission. */ }
+  return { state: "unresolved" };
+}

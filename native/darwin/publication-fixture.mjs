@@ -7,20 +7,25 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
-import { publishInline } from "./publication.ts";
+import { publishInline, reconcileInlinePublication } from "./publication.ts";
 
 if (!isMainThread) {
   const { createHost, protocolVersion } = createRequire(import.meta.url)(workerData.module);
   assert.equal(protocolVersion, 1);
   const host = createHost(workerData.options);
-  parentPort.on("message", ({ operation, input }) => {
+  parentPort.on("message", ({ operation, input, loseReply }) => {
     try {
       if (operation === "close") {
         host.close();
         parentPort.postMessage({ closed: true });
         parentPort.close();
       } else {
-        parentPort.postMessage({ value: host.invoke(operation, input) });
+        const value = host.invoke(operation, input);
+        if (loseReply) {
+          assert.deepEqual(value, { status: "accepted" });
+          process.exit(0);
+        }
+        parentPort.postMessage({ value });
       }
     } catch (error) {
       parentPort.postMessage({ error: error.message });
@@ -47,6 +52,13 @@ if (!isMainThread) {
         const [result] = await response;
         if (result.error) throw Error(result.error);
         return result.value;
+      },
+      terminate: () => thread.terminate(),
+      async publishAndLoseReply(input) {
+        const exited = once(thread, "exit");
+        thread.postMessage({ operation: "publication.publish", input, loseReply: true });
+        assert.equal((await exited)[0], 0);
+        throw Error("Worker exited after rename");
       },
       async close() {
         const exited = once(thread, "exit");
@@ -79,17 +91,18 @@ if (!isMainThread) {
     const args = { path: ["target"], rootId: "root", data: Buffer.from("published").toString("base64") };
     const context = (checkAccess = async () => {}) => ({ connection, signal, checkAccess, publicationId: randomBytes(32).toString("hex") });
     const exists = path => stat(path).then(() => true, error => { if (error.code === "ENOENT") return false; throw error; });
+    const publishableStages = async () => (await readdir(staging)).filter(name => name.startsWith("stage-"));
 
     let calls = 0;
     await assert.rejects(publishInline(worker, "create", args, context(async () => {
       calls++;
       assert.equal(await exists(target), false);
-      assert.equal((await readdir(staging)).length, 1);
+      assert.equal((await publishableStages()).length, 1);
       throw Error("Access denied by core");
     })), /Access denied by core/);
     assert.equal(calls, 1);
     assert.equal(await exists(target), false);
-    assert.deepEqual(await readdir(staging), []);
+    assert.deepEqual(await publishableStages(), []);
 
     assert.deepEqual(await publishInline(worker, "create", args, context()), { status: "accepted" });
     assert.equal(await readFile(target, "utf8"), "published");
@@ -125,25 +138,57 @@ if (!isMainThread) {
     assert.equal(await exists(join(root, "formerly-nested", "target")), false);
 
     const missing = { ...args, path: ["ambiguous"] };
+    const lost = context();
+    const recoveryInput = { publicationId: lost.publicationId, currentBinding: connection.credentials };
     const dropFinalReply = {
-      async invoke(operation, input) {
-        const outcome = await worker.invoke(operation, input);
-        if (operation === "publication.publish") {
-          assert.deepEqual(outcome, { status: "accepted" });
-          throw Error("Simulated loss of worker reply");
-        }
-        return outcome;
+      invoke(operation, input) {
+        return operation === "publication.publish" ? worker.publishAndLoseReply(input) : worker.invoke(operation, input);
       },
     };
-    await assert.rejects(publishInline(dropFinalReply, "create", missing, context()), error => {
+    await assert.rejects(publishInline(dropFinalReply, "create", missing, lost), error => {
       assert.equal(error.definitive, undefined);
       assert.match(error.message, /outcome unavailable/);
       return true;
     });
     assert.equal(await readFile(join(root, "ambiguous"), "utf8"), "published");
-    assert.deepEqual(await readdir(staging), []);
-    await worker.close();
-    console.log("Darwin inline publication passed: access denial, atomic create and replacement, ACL/containment, and ambiguous reply");
+    assert.deepEqual(await publishableStages(), []);
+
+    // Model loss of the completion marker in the window after rename. Recovery
+    // must use the destination inode, then persist proof for subsequent lookups.
+    await rm(join(staging, "completed-" + lost.publicationId));
+    const fresh = start();
+    assert.deepEqual(await reconcileInlinePublication(fresh, recoveryInput), { state: "completed" });
+    await rm(join(root, "ambiguous"));
+    assert.deepEqual(await reconcileInlinePublication(fresh, recoveryInput), { state: "completed" });
+
+    const crashed = start();
+    const planned = {
+      publicationId: randomBytes(32).toString("hex"), currentBinding: connection.credentials,
+      disposition: "create", path: ["never-published"], data: Buffer.from("staged only"),
+    };
+    const plan = await crashed.invoke("publication.prepare", planned);
+    await crashed.terminate();
+    assert.equal(await exists(join(root, "never-published")), false);
+    assert.deepEqual(await reconcileInlinePublication(fresh, planned), { state: "fenced" });
+    assert.deepEqual(await reconcileInlinePublication(fresh, planned), { state: "fenced" });
+    assert.equal(await exists(join(root, "never-published")), false);
+    assert.deepEqual(await publishableStages(), []);
+    assert.deepEqual((await fresh.invoke("publication.publish", { publicationId: planned.publicationId, stage: plan.stage })).status, "rejected");
+    assert.equal((await fresh.invoke("publication.prepare", planned)).status, "rejected");
+
+    const mismatch = { ...planned, publicationId: randomBytes(32).toString("hex"), path: ["same-bytes"] };
+    const unproved = start();
+    await unproved.invoke("publication.prepare", mismatch);
+    await unproved.terminate();
+    await rename(join(staging, "stage-" + mismatch.publicationId), join(staging, "unrelated-private-name"));
+    await writeFile(join(root, "same-bytes"), mismatch.data);
+    assert.deepEqual(await reconcileInlinePublication(fresh, mismatch), { state: "unresolved" });
+    assert.deepEqual(await reconcileInlinePublication(fresh, {
+      publicationId: randomBytes(32).toString("hex"), currentBinding: connection.credentials,
+    }), { state: "unresolved" });
+    await fresh.close();
+    console.log("Darwin inline publication and restart recovery passed: completed, fenced, and unresolved identities");
+
   } finally {
     await Promise.all([...workers].map(worker => worker.terminate()));
     await rm(base, { recursive: true, force: true });
