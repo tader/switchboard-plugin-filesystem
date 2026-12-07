@@ -254,7 +254,18 @@ public:
             throw Failure::invalid_path;
         }
         const auto destination = reopen(binding);
-        publish_replacement(destination, name, L"stage-" + publication_id, bytes, policy());
+        publish_replacement(destination, name, publication_id, bytes, policy());
+    }
+
+    PublicationOutcome reconcile(const Binding& binding, const std::wstring& publication_id) {
+        if (publication_id.size() != 64 || publication_id.find_first_not_of(hex) != std::wstring::npos) {
+            throw Failure::invalid_path;
+        }
+        try {
+            return reconcile_replacement(reopen(binding), publication_id, policy());
+        } catch (Failure) {
+            return PublicationOutcome::uncertain;
+        }
     }
 
 private:
@@ -473,13 +484,26 @@ napi_value invoke(napi_env env, napi_callback_info info) {
             if (type != napi_uint8_array || length > 1024 * 1024) throw Failure::invalid_path;
             const auto published = string(env, L"published");
             const auto rejected = string(env, L"rejected");
+            const auto uncertain = string(env, L"uncertain");
             auto& current = host();
             try {
                 current.replace(*binding, name, publication_id, {static_cast<const std::byte*>(bytes), length});
+            } catch (PublicationUncertain) {
+                return uncertain;
             } catch (Failure) {
                 return rejected;
             }
             return published;
+        }
+        if (operation == L"publication.reconcile") {
+            const auto binding = read_binding(env, property(env, input, "binding"));
+            if (!binding) throw Failure::invalid_path;
+            const auto id = text(env, property(env, input, "publicationId"), 64);
+            switch (host().reconcile(*binding, id)) {
+            case PublicationOutcome::completed: return string(env, L"completed");
+            case PublicationOutcome::fenced: return string(env, L"fenced");
+            case PublicationOutcome::uncertain: return string(env, L"uncertain");
+            }
         }
         const auto draft = text(env, property(env, input, "draft"), 64);
         if (operation == L"folders.open") {

@@ -14,6 +14,8 @@
 namespace filesystem_windows {
 
 enum class Failure { invalid_path, unavailable, unsupported_storage, changed_identity, listing_limit };
+struct PublicationUncertain {};
+enum class PublicationOutcome { completed, fenced, uncertain };
 
 class Handle {
 public:
@@ -85,7 +87,9 @@ Directory bind_directory(std::wstring_view path, std::span<const Identity> obser
 // Replace a direct child with already-staged bytes. Only the final
 // handle-relative rename changes the destination namespace.
 void publish_replacement(const Directory& destination, std::wstring_view name,
-                         std::wstring_view stage_name, std::span<const std::byte> bytes,
+                         std::wstring_view publication_id, std::span<const std::byte> bytes,
                          PrivateObjects private_objects);
+PublicationOutcome reconcile_replacement(const Directory& destination, std::wstring_view publication_id,
+                                         PrivateObjects private_objects);
 
 }

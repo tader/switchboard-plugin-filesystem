@@ -63,21 +63,28 @@ DirectoryPolicy policy_for(const Identity& identity, PrivateObjects private_obje
         ? DirectoryPolicy::browse_only : DirectoryPolicy::eligible;
 }
 
-Object inspect(Handle handle, PrivateObjects private_objects) {
-    const auto tag = information<FILE_ATTRIBUTE_TAG_INFO>(handle.get(), FileAttributeTagInfo);
-    if (GetFileType(handle.get()) != FILE_TYPE_DISK ||
+Identity inspect_identity(HANDLE handle, bool& directory) {
+    const auto tag = information<FILE_ATTRIBUTE_TAG_INFO>(handle, FileAttributeTagInfo);
+    if (GetFileType(handle) != FILE_TYPE_DISK ||
         (tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
         throw Failure::invalid_path;
     }
-    const auto standard = information<FILE_STANDARD_INFO>(handle.get(), FileStandardInfo);
+    const auto standard = information<FILE_STANDARD_INFO>(handle, FileStandardInfo);
     if (standard.DeletePending || (!standard.Directory && standard.NumberOfLinks != 1)) {
         throw Failure::invalid_path;
     }
-    const auto id = information<FILE_ID_INFO>(handle.get(), FileIdInfo);
-    const auto basic = information<FILE_BASIC_INFO>(handle.get(), FileBasicInfo);
+    const auto id = information<FILE_ID_INFO>(handle, FileIdInfo);
+    const auto basic = information<FILE_BASIC_INFO>(handle, FileBasicInfo);
     Identity identity{id.VolumeSerialNumber, {}, static_cast<std::uint64_t>(basic.CreationTime.QuadPart)};
     std::ranges::copy(id.FileId.Identifier, identity.file.begin());
-    return {std::move(handle), identity, {}, standard.Directory != FALSE, policy_for(identity, private_objects)};
+    directory = standard.Directory != FALSE;
+    return identity;
+}
+
+Object inspect(Handle handle, PrivateObjects private_objects) {
+    bool directory;
+    const auto identity = inspect_identity(handle.get(), directory);
+    return {std::move(handle), identity, {}, directory, policy_for(identity, private_objects)};
 }
 
 std::wstring actual_leaf(HANDLE handle) {
@@ -248,15 +255,16 @@ Handle create_stage(const Object& stage_directory, std::wstring_view name, const
     HANDLE raw = INVALID_HANDLE_VALUE;
     IO_STATUS_BLOCK status{};
     constexpr ULONG create_new = 2;
-    constexpr ULONG no_follow_sync_file = 0x00200060;
-    if (create(&raw, DELETE | SYNCHRONIZE | FILE_WRITE_DATA | READ_CONTROL | WRITE_DAC, &attributes,
-               &status, nullptr, FILE_ATTRIBUTE_NORMAL, 0, create_new, no_follow_sync_file, nullptr, 0) < 0) {
+    constexpr ULONG no_follow_sync_write_through_file = 0x00200062;
+    if (create(&raw, DELETE | SYNCHRONIZE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES |
+               FILE_WRITE_DATA | READ_CONTROL | WRITE_DAC, &attributes,
+               &status, nullptr, FILE_ATTRIBUTE_NORMAL, 0, create_new, no_follow_sync_write_through_file, nullptr, 0) < 0) {
         throw Failure::unavailable;
     }
     return Handle(raw);
 }
 
-void rename_replacement(HANDLE stage, HANDLE parent, std::wstring_view leaf) {
+void rename_file(HANDLE stage, HANDLE parent, std::wstring_view leaf, ULONG flags) {
     using SetInformation = NTSTATUS (NTAPI*)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, ULONG);
     static const auto set_information =
         std::bit_cast<SetInformation>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSetInformationFile"));
@@ -265,17 +273,57 @@ void rename_replacement(HANDLE stage, HANDLE parent, std::wstring_view leaf) {
     const auto length = leaf.size() * sizeof(wchar_t);
     alignas(FILE_RENAME_INFO) std::array<std::byte, header + 255 * sizeof(wchar_t)> buffer{};
     auto* info = reinterpret_cast<FILE_RENAME_INFO*>(buffer.data());
-    info->Flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+    info->Flags = flags;
     info->RootDirectory = parent;
     info->FileNameLength = static_cast<DWORD>(length);
     std::memcpy(info->FileName, leaf.data(), length);
-    // This atomic NTFS rename is the externally visible publication boundary.
     IO_STATUS_BLOCK status{};
     constexpr ULONG rename_ex = 65;
     const auto size = static_cast<ULONG>(std::max(sizeof(FILE_RENAME_INFO), header + length));
     if (set_information(stage, &status, info, size, rename_ex) < 0) {
         throw Failure::unavailable;
     }
+}
+
+struct PublicationRecord {
+    std::uint64_t version;
+    Identity root;
+    Identity staging;
+    Identity original;
+    Identity staged;
+    wchar_t name[256];
+};
+static_assert(sizeof(Identity) == 32 && sizeof(PublicationRecord) == 648);
+
+Object verified_staging(const Object& parent, const Security& expected) {
+    auto staging = open_relative(parent, L".switchboard-staging", {}, true, FILE_ADD_FILE | READ_CONTROL);
+    if (!staging.directory) throw Failure::invalid_path;
+    const auto security = permissions(staging.handle.get());
+    if (!EqualSid(owner(expected), owner(security)) || !is_protected(security) ||
+        !same_acl(acl(expected), acl(security))) throw Failure::unavailable;
+    return staging;
+}
+
+void write_record(HANDLE handle, const PublicationRecord& record) {
+    DWORD written = 0;
+    if (!WriteFile(handle, &record, sizeof(record), &written, nullptr) ||
+        written != sizeof(record) || !FlushFileBuffers(handle)) throw Failure::unavailable;
+}
+
+PublicationRecord read_record(const Object& staging, std::wstring_view name) {
+    const auto evidence = open_relative(staging, name, {}, false, FILE_READ_DATA | READ_CONTROL);
+    const auto security = permissions(evidence.handle.get());
+    const auto sid = service_sid();
+    const auto expected = descriptor(L"O:" + sid + L"D:P(A;;FA;;;" + sid + L")");
+    if (evidence.directory || !EqualSid(owner(expected), owner(security)) ||
+        !is_protected(security) || !same_acl(acl(expected), acl(security))) throw Failure::unavailable;
+    PublicationRecord record{};
+    LARGE_INTEGER size;
+    DWORD count = 0;
+    if (!GetFileSizeEx(evidence.handle.get(), &size) || size.QuadPart != sizeof(record) ||
+        !ReadFile(evidence.handle.get(), &record, sizeof(record), &count, nullptr) ||
+        count != sizeof(record) || record.version != 1) throw Failure::unavailable;
+    return record;
 }
 
 std::vector<Object> walk_path(std::wstring_view path, PrivateObjects private_objects,
@@ -376,7 +424,7 @@ Directory bind_directory(std::wstring_view path, std::span<const Identity> obser
 }
 
 void publish_replacement(const Directory& destination, std::wstring_view name,
-                         std::wstring_view stage_name, std::span<const std::byte> bytes,
+                         std::wstring_view publication_id, std::span<const std::byte> bytes,
                          PrivateObjects private_objects) {
     if (destination.chain.size() < 2 || !valid_leaf(name, false) || bytes.size() > 1024 * 1024) {
         throw Failure::invalid_path;
@@ -387,13 +435,9 @@ void publish_replacement(const Directory& destination, std::wstring_view name,
     if (parent.identity != original.identity || parent.policy != DirectoryPolicy::eligible) {
         throw Failure::changed_identity;
     }
-    auto staging = open_relative(parent, L".switchboard-staging", {}, true, FILE_ADD_FILE | READ_CONTROL);
-    if (!staging.directory) throw Failure::invalid_path;
     const auto sid = service_sid();
     const auto expected = descriptor(L"O:" + sid + L"D:P(A;OICI;FA;;;" + sid + L")");
-    const auto folder_security = permissions(staging.handle.get());
-    if (!EqualSid(owner(expected), owner(folder_security)) || !is_protected(folder_security) ||
-        !same_acl(acl(expected), acl(folder_security))) throw Failure::unavailable;
+    auto staging = verified_staging(parent, expected);
 
     constexpr ULONG share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
     constexpr ACCESS_MASK access = FILE_WRITE_DATA | READ_CONTROL;
@@ -403,7 +447,18 @@ void publish_replacement(const Directory& destination, std::wstring_view name,
         !is_protected(target_security) || !acl(target_security)) throw Failure::unavailable;
 
     const auto private_file = descriptor(L"O:" + sid + L"D:P(A;;FA;;;" + sid + L")");
-    auto stage = create_stage(staging, stage_name, private_file);
+    const std::wstring id(publication_id);
+    // Reserve the ID exclusively before touching a stage. Never overwrite or
+    // delete the record here, even if a duplicate reaches the worker.
+    auto evidence = [&] {
+        try {
+            return create_stage(staging, L"evidence-" + id, private_file);
+        } catch (Failure) {
+            throw PublicationUncertain{};
+        }
+    }();
+    auto stage = create_stage(staging, L"stage-" + id, private_file);
+    bool recorded = false;
     try {
         DWORD written = 0;
         if (!WriteFile(stage.get(), bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr) ||
@@ -424,11 +479,70 @@ void publish_replacement(const Directory& destination, std::wstring_view name,
         if (current.identity != target.identity || !EqualSid(owner(current_security), owner(target_security)) ||
             !is_protected(current_security) || !same_acl(acl(current_security), acl(target_security)) ||
             !same_acl(acl(current_security, true), acl(target_security, true))) throw Failure::changed_identity;
-        rename_replacement(stage.get(), parent.handle.get(), current.name);
+        // NTFS replacement can carry the old name's creation time through
+        // tunneling. Set it before capturing the staged identity.
+        const FILETIME created{static_cast<DWORD>(current.identity.created),
+                               static_cast<DWORD>(current.identity.created >> 32)};
+        if (!SetFileTime(stage.get(), &created, nullptr, nullptr) ||
+            !FlushFileBuffers(stage.get())) throw Failure::unavailable;
+        bool directory;
+        const auto staged = inspect_identity(stage.get(), directory);
+        if (directory || staged.volume != parent.identity.volume) throw Failure::unavailable;
+        PublicationRecord record{1, original.identity, staging.identity, current.identity, staged, {}};
+        std::ranges::copy(current.name, record.name);
+        write_record(evidence.get(), record);
+        recorded = true;
+        // The atomic NTFS rename is the externally visible publication boundary.
+        rename_file(stage.get(), parent.handle.get(), current.name,
+                    FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS);
+        if (!FlushFileBuffers(stage.get())) throw PublicationUncertain{};
     } catch (...) {
+        if (recorded) throw PublicationUncertain{};
         FILE_DISPOSITION_INFO remove{TRUE};
         SetFileInformationByHandle(stage.get(), FileDispositionInfo, &remove, sizeof(remove));
         throw;
+    }
+}
+
+PublicationOutcome reconcile_replacement(const Directory& destination, std::wstring_view publication_id,
+                                         PrivateObjects private_objects) {
+    try {
+        const auto& parent = destination.leaf();
+        const auto sid = service_sid();
+        const auto expected = descriptor(L"O:" + sid + L"D:P(A;OICI;FA;;;" + sid + L")");
+        const auto staging = verified_staging(parent, expected);
+        const std::wstring id(publication_id);
+        const auto record = read_record(staging, L"evidence-" + id);
+        const auto end = std::ranges::find(record.name, L'\0');
+        const std::wstring_view name(record.name, end);
+        if (end == std::end(record.name) || !valid_leaf(name, false) || record.root != parent.identity ||
+            record.staging != staging.identity || record.staged.volume != parent.identity.volume ||
+            record.original.volume != parent.identity.volume || record.staged == record.original) {
+            return PublicationOutcome::uncertain;
+        }
+
+        const auto fenced_name = L"fenced-" + id;
+        try {
+            auto fenced = open_relative(staging, fenced_name, {}, false);
+            if (!fenced.directory && fenced.identity == record.staged) return PublicationOutcome::fenced;
+            return PublicationOutcome::uncertain;
+        } catch (Failure) {
+            // An exclusive fence rename below also refuses an occupied name.
+        }
+
+        const auto target = open_child(parent, name, private_objects);
+        if (target.directory) return PublicationOutcome::uncertain;
+        if (target.identity == record.staged) return PublicationOutcome::completed;
+        if (target.identity != record.original) return PublicationOutcome::uncertain;
+        // The publisher holds its stage with no sharing. An exclusive reopen
+        // proves this worker can fence the staged identity before reporting it.
+        auto stage = open_relative(staging, L"stage-" + id, {}, false, DELETE | FILE_WRITE_DATA, 0);
+        if (stage.directory || stage.identity != record.staged) return PublicationOutcome::uncertain;
+        rename_file(stage.handle.get(), staging.handle.get(), fenced_name, 0);
+        if (!FlushFileBuffers(stage.handle.get())) return PublicationOutcome::uncertain;
+        return PublicationOutcome::fenced;
+    } catch (Failure) {
+        return PublicationOutcome::uncertain;
     }
 }
 

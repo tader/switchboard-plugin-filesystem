@@ -207,6 +207,15 @@ napi_value invoke(napi_env env, napi_callback_info info) {
             if (stage != property(env, input, "publicationId")) unavailable();
             return encode_outcome(env, addon.publication.publish(stage));
         }
+        if (operation == "publication.reconcile") {
+            const auto binding = current_binding(env, input);
+            if (!binding) unavailable();
+            const auto state = addon.publication.recover(property(env, input, "publicationId"), *binding);
+            auto result = object(env);
+            set_text(env, result, "state", state == RecoveryOutcome::completed ? "completed" :
+                state == RecoveryOutcome::fenced ? "fenced" : "unresolved");
+            return result;
+        }
         if (operation == "publication.discard") {
             const auto stage = property(env, input, "stage");
             if (stage != property(env, input, "publicationId")) unavailable();

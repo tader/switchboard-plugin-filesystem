@@ -121,8 +121,30 @@ test("inline adapters pass the core admission ID to native and keep a lost reply
   }), /Denied/);
   assert.deepEqual(calls.splice(0), ["publication.prepare", "publication.discard"]);
   assert.deepEqual(await replaceWindowsFile(worker, context, {
-    rootId: managedFolder.rootId, revision: managedFolder.revision, binding, name: "target", bytes: Buffer.alloc(0),
+    rootId: managedFolder.rootId, revision: managedFolder.revision, name: "target", bytes: Buffer.alloc(0),
   }), { status: "uncertain" });
   assert.deepEqual(calls, ["authorize", "publication.replace"]);
   assert.deepEqual(admissionIds, Array(5).fill(publicationId));
+});
+
+test("reconciliation looks up the original private binding without publishing again", async () => {
+  const { reconcileInlinePublication } = await import("../native/darwin/publication.ts");
+  const { reconcileWindowsPublication } = await import("../native/windows/publication.ts");
+  const publicationId = "b".repeat(64);
+  const binding = { identity: "original-native-id" };
+  const requests: { operation: string; input: unknown }[] = [];
+  const worker = {
+    assertCurrent() {},
+    close() {},
+    invoke(operation: string, input: unknown) {
+      requests.push({ operation, input });
+      return requests.length === 1 ? { state: "completed" } : "fenced";
+    },
+  };
+  assert.deepEqual(await reconcileInlinePublication(worker, { publicationId, currentBinding: binding }), { state: "completed" });
+  assert.equal(await reconcileWindowsPublication(worker, { publicationId, binding }), "fenced");
+  assert.deepEqual(requests, [
+    { operation: "publication.reconcile", input: { publicationId, currentBinding: binding } },
+    { operation: "publication.reconcile", input: { publicationId, binding } },
+  ]);
 });
