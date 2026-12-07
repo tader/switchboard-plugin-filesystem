@@ -1,4 +1,4 @@
-#include "folder_host.h"
+#include "publication.h"
 
 #include <node_api.h>
 
@@ -129,11 +129,56 @@ napi_value encode_binding(napi_env env, const Binding& binding) {
     return output;
 }
 
-FolderHost& unwrap(napi_env env, napi_value self) {
+struct AddonHost {
+    FolderHost folders;
+    InlinePublication publication;
+
+    AddonHost(const std::vector<std::string>& roots, const std::vector<std::string>& private_paths,
+              const std::optional<std::string>& staging_path)
+        : folders(roots, private_paths), publication(folders, staging_path) {}
+};
+
+napi_value encode_outcome(napi_env env, PublicationOutcome outcome) {
+    auto output = object(env);
+    if (outcome == PublicationOutcome::accepted) set_text(env, output, "status", "accepted");
+    else if (outcome == PublicationOutcome::uncertain) set_text(env, output, "status", "uncertain");
+    else {
+        set_text(env, output, "status", "rejected");
+        set_text(env, output, "code", outcome == PublicationOutcome::conflict ? "conflict" : "source_unavailable");
+    }
+    return output;
+}
+
+napi_value prepare_publication(napi_env env, InlinePublication& publication, napi_value input) {
+    const auto binding = current_binding(env, input);
+    if (!binding) unavailable();
+    const auto path = strings(env, get(env, input, "path"));
+    const auto disposition = property(env, input, "disposition");
+    if (disposition != "create" && disposition != "replace") unavailable();
+    napi_typedarray_type type;
+    size_t size;
+    void* bytes;
+    check(napi_get_typedarray_info(env, get(env, input, "data"), &type, &size, &bytes, nullptr, nullptr));
+    if (type != napi_uint8_array) unavailable();
+    try {
+        const auto token = publication.prepare(*binding, path, disposition == "replace",
+            static_cast<const unsigned char*>(bytes), size);
+        auto result = object(env);
+        set_text(env, result, "stage", token);
+        return result;
+    } catch (const std::system_error& error) {
+        return encode_outcome(env, error.code().value() == EEXIST ? PublicationOutcome::conflict
+                                                                : PublicationOutcome::unavailable);
+    } catch (...) {
+        return encode_outcome(env, PublicationOutcome::unavailable);
+    }
+}
+
+AddonHost& unwrap(napi_env env, napi_value self) {
     void* native = nullptr;
     check(napi_unwrap(env, self, &native));
     if (!native) unavailable();
-    return *static_cast<FolderHost*>(native);
+    return *static_cast<AddonHost*>(native);
 }
 
 template <class Callback>
@@ -152,9 +197,18 @@ napi_value invoke(napi_env env, napi_callback_info info) {
         napi_value args[2], self;
         check(napi_get_cb_info(env, info, &count, args, &self, nullptr));
         if (count != 2) unavailable();
-        auto& host = unwrap(env, self);
+        auto& addon = unwrap(env, self);
+        auto& host = addon.folders;
         const auto operation = text(env, args[0]);
         const auto input = args[1];
+        if (operation == "publication.prepare") return prepare_publication(env, addon.publication, input);
+        if (operation == "publication.publish") {
+            return encode_outcome(env, addon.publication.publish(property(env, input, "stage")));
+        }
+        if (operation == "publication.discard") {
+            addon.publication.discard(property(env, input, "stage"));
+            return empty(env);
+        }
         const auto draft = property(env, input, "draft");
 
         if (operation == "folders.open") {
@@ -189,7 +243,9 @@ napi_value close(napi_env env, napi_callback_info info) {
         size_t count = 0;
         napi_value self;
         check(napi_get_cb_info(env, info, &count, nullptr, &self, nullptr));
-        unwrap(env, self).close();
+        auto& host = unwrap(env, self);
+        host.publication.close();
+        host.folders.close();
         return empty(env);
     });
 }
@@ -200,8 +256,9 @@ napi_value create_host(napi_env env, napi_callback_info info) {
         napi_value options;
         check(napi_get_cb_info(env, info, &count, &options, nullptr, nullptr));
         if (count != 1) unavailable();
-        auto host = std::make_unique<FolderHost>(
-            strings(env, get(env, options, "roots")), strings(env, get(env, options, "privatePaths")));
+        auto host = std::make_unique<AddonHost>(
+            strings(env, get(env, options, "roots")), strings(env, get(env, options, "privatePaths")),
+            optional_text(env, options, "stagingPath"));
         const auto result = object(env);
         const napi_property_descriptor methods[] = {
             {"invoke", nullptr, invoke, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -209,7 +266,7 @@ napi_value create_host(napi_env env, napi_callback_info info) {
         };
         check(napi_define_properties(env, result, 2, methods));
         check(napi_wrap(env, result, host.get(), [](napi_env, void* value, void*) {
-            delete static_cast<FolderHost*>(value);
+            delete static_cast<AddonHost*>(value);
         }, nullptr, nullptr));
         host.release();
         return result;
