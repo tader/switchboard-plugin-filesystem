@@ -5,6 +5,7 @@ type PublicationWorker = {
 type PublicationContext = {
   connection: { managedFolder?: { rootId: string; revision: string; allowWrite: boolean } };
   signal: AbortSignal;
+  publicationId: string;
   checkAccess(): Promise<void>;
 };
 
@@ -18,8 +19,9 @@ export async function replaceWindowsFile(
   context: PublicationContext,
   request: { rootId: string; revision: string; binding: unknown; name: string; bytes: Uint8Array },
 ) {
+  const { publicationId } = context;
   const managed = context.connection.managedFolder;
-  if (!managed?.allowWrite || managed.rootId !== request.rootId || managed.revision !== request.revision) {
+  if (!publicationId || !managed?.allowWrite || managed.rootId !== request.rootId || managed.revision !== request.revision) {
     throw reject("permission_denied");
   }
   const { binding, name, bytes } = request;
@@ -29,7 +31,7 @@ export async function replaceWindowsFile(
 
   let outcome: unknown;
   try {
-    outcome = await worker.invoke("publication.replace", { binding, name, bytes });
+    outcome = await worker.invoke("publication.replace", { publicationId, binding, name, bytes });
   } catch {
     // The worker may have completed the rename before its reply was lost.
     return { status: "uncertain" } as const;

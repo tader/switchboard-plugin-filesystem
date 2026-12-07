@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -35,6 +36,7 @@ try {
   const context = {
     connection: { managedFolder: { ...scope, allowWrite: true } },
     signal: new AbortController().signal,
+    publicationId: randomBytes(32).toString("hex"),
     async checkAccess() {},
   };
   let dispatched = false;

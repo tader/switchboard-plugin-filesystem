@@ -89,3 +89,40 @@ test("the folder settings adapter keeps each draft and publication pin on its ow
   active = false;
   await assert.rejects(settings.browse({ location: "root", signal: second.signal }), /retired/);
 });
+
+test("inline adapters pass the core admission ID to native and keep a lost reply ambiguous", async () => {
+  const { publishInline } = await import("../native/darwin/publication.ts");
+  const { replaceWindowsFile } = await import("../native/windows/publication.ts");
+  const publicationId = "a".repeat(64);
+  const binding = { identity: "native-id" };
+  const managedFolder = { rootId: "root", revision: "saved", allowWrite: true };
+  const calls: string[] = [];
+  const admissionIds: string[] = [];
+  const worker = {
+    assertCurrent() {},
+    close() {},
+    invoke(operation: string, input: unknown) {
+      calls.push(operation);
+      admissionIds.push((input as { publicationId: string }).publicationId);
+      if (operation === "publication.prepare") return { stage: publicationId };
+      if (operation === "publication.discard") return {};
+      throw Error("Worker reply lost");
+    },
+  };
+  const context = {
+    publicationId, connection: { managedFolder, credentials: binding }, signal: new AbortController().signal,
+    async checkAccess() { calls.push("authorize"); },
+  };
+  const args = { rootId: managedFolder.rootId, path: ["target"], data: "" };
+  await assert.rejects(publishInline(worker, "create", args, context), /outcome unavailable/);
+  assert.deepEqual(calls.splice(0), ["publication.prepare", "authorize", "publication.publish"]);
+  await assert.rejects(publishInline(worker, "create", args, {
+    ...context, async checkAccess() { throw Error("Denied"); },
+  }), /Denied/);
+  assert.deepEqual(calls.splice(0), ["publication.prepare", "publication.discard"]);
+  assert.deepEqual(await replaceWindowsFile(worker, context, {
+    rootId: managedFolder.rootId, revision: managedFolder.revision, binding, name: "target", bytes: Buffer.alloc(0),
+  }), { status: "uncertain" });
+  assert.deepEqual(calls, ["authorize", "publication.replace"]);
+  assert.deepEqual(admissionIds, Array(5).fill(publicationId));
+});

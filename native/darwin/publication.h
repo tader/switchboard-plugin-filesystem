@@ -63,9 +63,9 @@ class InlinePublication {
         Descriptor file;
         bool published = false;
 
-        Stage(Binding root, std::vector<std::string> path, bool replace, OpenFolder staging, const Destination& destination)
+        Stage(Binding root, std::vector<std::string> path, bool replace, OpenFolder staging, const Destination& destination, const std::string& id)
             : root(std::move(root)), path(std::move(path)), replace(replace), directory(std::move(staging)),
-              parent_chain(destination.parent.binding.chain), previous(destination.existing), name(token()),
+              parent_chain(destination.parent.binding.chain), previous(destination.existing), name("stage-" + id),
               file(::openat(directory.descriptor.get(), name.c_str(),
                    O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0666)) {}
 
@@ -116,15 +116,15 @@ public:
         if (staging_path) staging_ = host_.publication_staging(*staging_path).binding;
     }
 
-    std::string prepare(const Binding& root, const std::vector<std::string>& path, bool replace,
+    std::string prepare(const std::string& id, const Binding& root, const std::vector<std::string>& path, bool replace,
                         const unsigned char* content, size_t size) {
         validate_path(path);
-        if (size > 524288 || stages_.size() >= 32) unavailable();
+        if (id.size() != 64 || id.find_first_not_of("0123456789abcdef") != std::string::npos ||
+            stages_.count(id) || size > 524288 || stages_.size() >= 32) unavailable();
         auto stage_folder = staging();
         auto target = destination(root, path, replace);
         if (!inspect(stage_folder.descriptor).same_mount(inspect(target.parent.descriptor))) unavailable();
-        auto id = token();
-        auto stage = std::make_unique<Stage>(root, path, replace, std::move(stage_folder), target);
+        auto stage = std::make_unique<Stage>(root, path, replace, std::move(stage_folder), target, id);
         require_no_acl(stage->file);
         struct stat parent {}, file {};
         if (::fstat(target.parent.descriptor.get(), &parent) < 0 || ::fstat(stage->file.get(), &file) < 0) unavailable();

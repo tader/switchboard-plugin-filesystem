@@ -248,9 +248,13 @@ public:
         drafts_.erase(draft);
     }
 
-    void replace(const Binding& binding, std::wstring_view name, std::span<const std::byte> bytes) {
+    void replace(const Binding& binding, std::wstring_view name, const std::wstring& publication_id,
+                 std::span<const std::byte> bytes) {
+        if (publication_id.size() != 64 || publication_id.find_first_not_of(hex) != std::wstring::npos) {
+            throw Failure::invalid_path;
+        }
         const auto destination = reopen(binding);
-        publish_replacement(destination, name, L"stage-" + new_token(), bytes, policy());
+        publish_replacement(destination, name, L"stage-" + publication_id, bytes, policy());
     }
 
 private:
@@ -459,6 +463,7 @@ napi_value invoke(napi_env env, napi_callback_info info) {
             const auto binding = read_binding(env, property(env, input, "binding"));
             if (!binding) throw Failure::invalid_path;
             const auto name = text(env, property(env, input, "name"), 255);
+            const auto publication_id = text(env, property(env, input, "publicationId"), 64);
             const auto data = property(env, input, "bytes");
             napi_typedarray_type type;
             std::size_t length, offset;
@@ -470,7 +475,7 @@ napi_value invoke(napi_env env, napi_callback_info info) {
             const auto rejected = string(env, L"rejected");
             auto& current = host();
             try {
-                current.replace(*binding, name, {static_cast<const std::byte*>(bytes), length});
+                current.replace(*binding, name, publication_id, {static_cast<const std::byte*>(bytes), length});
             } catch (Failure) {
                 return rejected;
             }

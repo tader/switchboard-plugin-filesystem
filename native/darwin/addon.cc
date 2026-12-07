@@ -161,7 +161,7 @@ napi_value prepare_publication(napi_env env, InlinePublication& publication, nap
     check(napi_get_typedarray_info(env, get(env, input, "data"), &type, &size, &bytes, nullptr, nullptr));
     if (type != napi_uint8_array) unavailable();
     try {
-        const auto token = publication.prepare(*binding, path, disposition == "replace",
+        const auto token = publication.prepare(property(env, input, "publicationId"), *binding, path, disposition == "replace",
             static_cast<const unsigned char*>(bytes), size);
         auto result = object(env);
         set_text(env, result, "stage", token);
@@ -203,10 +203,14 @@ napi_value invoke(napi_env env, napi_callback_info info) {
         const auto input = args[1];
         if (operation == "publication.prepare") return prepare_publication(env, addon.publication, input);
         if (operation == "publication.publish") {
-            return encode_outcome(env, addon.publication.publish(property(env, input, "stage")));
+            const auto stage = property(env, input, "stage");
+            if (stage != property(env, input, "publicationId")) unavailable();
+            return encode_outcome(env, addon.publication.publish(stage));
         }
         if (operation == "publication.discard") {
-            addon.publication.discard(property(env, input, "stage"));
+            const auto stage = property(env, input, "stage");
+            if (stage != property(env, input, "publicationId")) unavailable();
+            addon.publication.discard(stage);
             return empty(env);
         }
         const auto draft = property(env, input, "draft");

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { chmod, link, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
@@ -76,7 +77,7 @@ if (!isMainThread) {
     };
     const signal = new AbortController().signal;
     const args = { path: ["target"], rootId: "root", data: Buffer.from("published").toString("base64") };
-    const context = (checkAccess = async () => {}) => ({ connection, signal, checkAccess });
+    const context = (checkAccess = async () => {}) => ({ connection, signal, checkAccess, publicationId: randomBytes(32).toString("hex") });
     const exists = path => stat(path).then(() => true, error => { if (error.code === "ENOENT") return false; throw error; });
 
     let calls = 0;

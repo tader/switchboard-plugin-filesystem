@@ -6,6 +6,7 @@ type Context = {
     credentials: unknown;
   };
   signal: AbortSignal;
+  publicationId: string;
   checkAccess(): Promise<void>;
 };
 
@@ -19,6 +20,8 @@ export async function publishInline(
   args: { rootId: string; path: string[]; data: string },
   context: Context,
 ): Promise<{ status: "accepted" }> {
+  const { publicationId } = context;
+  if (!publicationId) throw reject("permission_denied");
   const managed = context.connection.managedFolder;
   if (!managed || managed.rootId !== args.rootId) throw reject("not_found");
   if (!managed.allowWrite) throw reject("read_only");
@@ -31,7 +34,7 @@ export async function publishInline(
   try {
     prepared = await worker.invoke("publication.prepare", {
       currentBinding: context.connection.credentials,
-      disposition, path: args.path, data: content,
+      publicationId, disposition, path: args.path, data: content,
     }) as typeof prepared;
   } catch {
     // At this point the worker has only written inside private staging.
@@ -43,7 +46,7 @@ export async function publishInline(
     await context.checkAccess();
     if (context.signal.aborted) throw reject("permission_denied");
   } catch (error) {
-    try { await worker.invoke("publication.discard", { stage: prepared.stage }); } catch { /* Retired hosts clean up their own stages. */ }
+    try { await worker.invoke("publication.discard", { publicationId, stage: prepared.stage }); } catch { /* Retired hosts clean up their own stages. */ }
     throw error;
   }
 
@@ -51,7 +54,7 @@ export async function publishInline(
   // A failure or lost result from this point must retain core's durable admission.
   let result: { status: "accepted" | "uncertain" } | Rejected;
   try {
-    result = await worker.invoke("publication.publish", { stage: prepared.stage }) as typeof result;
+    result = await worker.invoke("publication.publish", { publicationId, stage: prepared.stage }) as typeof result;
   } catch {
     throw Error("Native publication outcome unavailable");
   }
