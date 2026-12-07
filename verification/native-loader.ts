@@ -128,23 +128,28 @@ test("inline adapters pass the core admission ID to native and keep a lost reply
 });
 
 test("reconciliation looks up the original private binding without publishing again", async () => {
-  const { reconcileInlinePublication } = await import("../native/darwin/publication.ts");
-  const { reconcileWindowsPublication } = await import("../native/windows/publication.ts");
+  const { folderPublicationRecovery } = await import("../native/publication-recovery.ts");
   const publicationId = "b".repeat(64);
   const binding = { identity: "original-native-id" };
   const requests: { operation: string; input: unknown }[] = [];
+  let closed = 0;
   const worker = {
     assertCurrent() {},
-    close() {},
+    close() { closed++; },
     invoke(operation: string, input: unknown) {
       requests.push({ operation, input });
       return requests.length === 1 ? { state: "completed" } : "fenced";
     },
   };
-  assert.deepEqual(await reconcileInlinePublication(worker, { publicationId, currentBinding: binding }), { state: "completed" });
-  assert.equal(await reconcileWindowsPublication(worker, { publicationId, binding }), "fenced");
+  assert.equal(await folderPublicationRecovery({}, "darwin", async () => worker)({ publicationId, currentBinding: binding }), "completed");
+  assert.equal(await folderPublicationRecovery({}, "win32", async () => worker)({ publicationId, currentBinding: binding }), "fenced");
+  assert.equal(await folderPublicationRecovery({}, "win32", async () => ({
+    ...worker, close() { throw Error("No acknowledgment"); },
+  }))({ publicationId, currentBinding: binding }), "unresolved");
+  assert.equal(closed, 2);
   assert.deepEqual(requests, [
     { operation: "publication.reconcile", input: { publicationId, currentBinding: binding } },
+    { operation: "publication.reconcile", input: { publicationId, binding } },
     { operation: "publication.reconcile", input: { publicationId, binding } },
   ]);
 });
