@@ -4,7 +4,11 @@ import type { NativeFolderHost } from "./load.ts";
 type Reply = { ready: true } | { closed: true } | { unavailable: true } |
   { id: number; value: unknown } | { id: number; failed: true };
 
-export async function spawnNativeFolderWorker(options: unknown): Promise<NativeFolderHost> {
+export interface NativeFolderWorker extends NativeFolderHost {
+  assertCurrent(): void;
+}
+
+export async function spawnNativeFolderWorker(options: unknown): Promise<NativeFolderWorker> {
   const worker = new Worker(new URL("./worker.ts", import.meta.url), { workerData: options });
   const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>();
   const ready = Promise.withResolvers<void>();
@@ -43,9 +47,13 @@ export async function spawnNativeFolderWorker(options: unknown): Promise<NativeF
     throw error;
   }
 
+  function assertCurrent() {
+    if (closing || exited) throw Error("Native folder worker unavailable");
+  }
   return {
+    assertCurrent,
     invoke(operation, input) {
-      if (closing || exited) throw Error("Native folder worker unavailable");
+      assertCurrent();
       if (pending.size >= 32) throw Error("Native folder worker busy");
       const id = ++sequence;
       const call = Promise.withResolvers<unknown>();

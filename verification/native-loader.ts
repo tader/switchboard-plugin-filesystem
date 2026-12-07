@@ -55,3 +55,37 @@ test("the worker uses its own package generation and denies absent artifacts", a
   const { spawnNativeFolderWorker } = await import(pathToFileURL(join(dir, "native", "client.ts")).href);
   await assert.rejects(spawnNativeFolderWorker({}), /worker unavailable/);
 });
+
+test("the folder settings adapter keeps each draft and publication pin on its owning worker", async () => {
+  const { nativeFolderSettings } = await import("../native/folder-settings.ts");
+  const calls: { operation: string; input: any }[] = [];
+  let active = true;
+  const settings = nativeFolderSettings({
+    assertCurrent() { if (!active) throw Error("Generation retired"); },
+    invoke(operation, input) {
+      calls.push({ operation, input });
+      if (operation === "folders.open") return { location: "root" };
+      if (operation === "folders.browse") return { name: "Folder", children: [], selection: "selection" };
+      if (operation === "folders.prepare") return { binding: { identity: "native-id" }, pin: "pin" };
+    },
+    close() { active = false; },
+  });
+  const first = new AbortController();
+  const second = new AbortController();
+  const location = await settings.open({ signal: first.signal });
+  await settings.open({ signal: second.signal });
+  assert.notEqual(calls[0].input.draft, calls[1].input.draft);
+  const page = await settings.browse({ location: location.location, signal: first.signal });
+  const prepared = await settings.prepare({ selection: page.selection!, allowWrite: false, signal: first.signal });
+  assert.deepEqual(prepared.binding, { identity: "native-id" });
+  prepared.assertCurrent();
+  first.abort();
+  assert.throws(prepared.assertCurrent);
+  prepared.release();
+  assert.equal(calls.at(-2)?.operation, "folders.closeDraft");
+  assert.equal(calls.at(-1)?.operation, "folders.release");
+  assert.equal(calls.at(-1)?.input.pin, "pin");
+  assert.equal(calls.at(-1)?.input.draft, calls[0].input.draft);
+  active = false;
+  await assert.rejects(settings.browse({ location: "root", signal: second.signal }), /retired/);
+});
