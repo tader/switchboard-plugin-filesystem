@@ -93,7 +93,7 @@ std::vector<std::string> strings(napi_env env, napi_value value) {
 std::optional<Binding> current_binding(napi_env env, napi_value input) {
     const auto value = get(env, input, "currentBinding");
     if (!present(env, value)) return {};
-    return Binding{property(env, value, "path"), strings(env, get(env, value, "chain"))};
+    return Binding{property(env, value, "path"), strings(env, get(env, value, "chain")), optional_text(env, value, "publicationStagingIdentity")};
 }
 
 napi_value encode_page(napi_env env, const Page& page) {
@@ -126,6 +126,7 @@ napi_value encode_binding(napi_env env, const Binding& binding) {
         check(napi_set_element(env, chain, static_cast<uint32_t>(i), string(env, binding.chain[i])));
     }
     set(env, output, "chain", chain);
+    if (binding.publication_staging_identity) set_text(env, output, "publicationStagingIdentity", *binding.publication_staging_identity);
     return output;
 }
 
@@ -166,9 +167,8 @@ napi_value prepare_publication(napi_env env, InlinePublication& publication, nap
         auto result = object(env);
         set_text(env, result, "stage", token);
         return result;
-    } catch (const std::system_error& error) {
-        return encode_outcome(env, error.code().value() == EEXIST ? PublicationOutcome::conflict
-                                                                : PublicationOutcome::unavailable);
+    } catch (const DestinationExists&) {
+        return encode_outcome(env, PublicationOutcome::conflict);
     } catch (...) {
         return encode_outcome(env, PublicationOutcome::unavailable);
     }
@@ -210,7 +210,10 @@ napi_value invoke(napi_env env, napi_callback_info info) {
         if (operation == "publication.reconcile") {
             const auto binding = current_binding(env, input);
             if (!binding) unavailable();
-            const auto state = addon.publication.recover(property(env, input, "publicationId"), *binding);
+            bool never_dispatched = false;
+            const auto phase = get(env, input, "neverDispatched");
+            if (present(env, phase)) check(napi_get_value_bool(env, phase, &never_dispatched));
+            const auto state = addon.publication.recover(property(env, input, "publicationId"), *binding, never_dispatched);
             auto result = object(env);
             set_text(env, result, "state", state == RecoveryOutcome::completed ? "completed" :
                 state == RecoveryOutcome::fenced ? "fenced" : "unresolved");
@@ -238,8 +241,10 @@ napi_value invoke(napi_env env, napi_callback_info info) {
         if (operation == "folders.prepare") {
             bool allow_write;
             check(napi_get_value_bool(env, get(env, input, "allowWrite"), &allow_write));
-            const auto prepared = host.prepare(draft, optional_text(env, input, "selection"), current_binding(env, input), allow_write);
+            auto staging_identity = addon.publication.staging_identity();
+            auto prepared = host.prepare(draft, optional_text(env, input, "selection"), current_binding(env, input), allow_write);
             auto result = object(env);
+            prepared.binding.publication_staging_identity = std::move(staging_identity);
             set(env, result, "binding", encode_binding(env, prepared.binding));
             set_text(env, result, "pin", prepared.pin);
             return result;

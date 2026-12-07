@@ -91,6 +91,7 @@ inline std::vector<std::string> components(const std::string& path, bool private
 struct Binding {
     std::string path;
     std::vector<std::string> chain;
+    std::optional<std::string> publication_staging_identity{};
 };
 
 struct OpenFolder {

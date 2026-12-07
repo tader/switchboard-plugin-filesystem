@@ -8,6 +8,7 @@ namespace linux_folder {
 
 enum class PublicationOutcome { accepted, conflict, unavailable, uncertain };
 enum class RecoveryOutcome { completed, fenced, unresolved };
+struct DestinationExists {};
 
 // The initial Linux publication slice supports exclusive create of a direct
 // child. No replacement or upload operation can reach this rename.
@@ -91,20 +92,34 @@ class InlinePublication {
         unavailable();
     }
 
-    static void reclaim_fenced(const Descriptor& directory, const std::string& stage, const std::string& identity) {
-        if (linked_identity(directory, stage, identity)) {
-            if (::unlinkat(directory.get(), stage.c_str(), 0) < 0 && errno != ENOENT) unavailable();
-            sync_directory(directory);
-        }
+    static bool absent(const Descriptor& directory, const std::string& name) {
+        struct stat entry {};
+        return ::fstatat(directory.get(), name.c_str(), &entry, AT_SYMLINK_NOFOLLOW) < 0 && errno == ENOENT;
     }
 
-    RecoveryOutcome reconcile(const std::string& id, const Binding& root) const {
+    static void reclaim_fenced(const Descriptor& directory, const std::string& stage, const std::string& identity) {
+        if (evidence_file(directory, stage)) {
+            if (!linked_identity(directory, stage, identity)) unavailable();
+            if (::unlinkat(directory.get(), stage.c_str(), 0) < 0 && errno != ENOENT) unavailable();
+        }
+        sync_directory(directory);
+    }
+
+    RecoveryOutcome reconcile(const std::string& id, const Binding& root, bool never_dispatched = false) const {
         validate_id(id);
         if (root.chain.empty()) return RecoveryOutcome::unresolved;
         auto work = staging();
         const auto& directory = work.descriptor;
         const auto record = read_evidence(directory, "evidence-" + id);
-        if (!record) return RecoveryOutcome::unresolved;
+        if (!record) {
+            if (!never_dispatched || root.publication_staging_identity != work.binding.chain.back())
+                return RecoveryOutcome::unresolved;
+            for (const auto* prefix : {"stage-", "fenced-", "completed-", "fence-confirmed-"}) {
+                if (!absent(directory, prefix + id)) return RecoveryOutcome::unresolved;
+            }
+            sync_directory(directory);
+            return RecoveryOutcome::fenced;
+        }
         const auto proof = PublicationEvidence::decode(*record);
         if (proof.path.size() != 1 || proof.root != root.chain.back() ||
             proof.staging != work.binding.chain.back() || proof.parent != root.chain)
@@ -118,6 +133,7 @@ class InlinePublication {
         const auto fenced = "fenced-" + id;
         const auto terminal = "fence-confirmed-" + id;
         if (const auto done = read_evidence(directory, terminal); done && *done == proof.staged_file) {
+            if (!absent(directory, stage)) return RecoveryOutcome::unresolved;
             reclaim_fenced(directory, fenced, proof.staged_file);
             return RecoveryOutcome::fenced;
         }
@@ -126,6 +142,7 @@ class InlinePublication {
         if (linked_identity(directory, fenced, proof.staged_file)) {
             sync_directory(directory);
             persist_terminal(directory, terminal, proof.staged_file);
+            if (!absent(directory, stage)) return RecoveryOutcome::unresolved;
             reclaim_fenced(directory, fenced, proof.staged_file);
             return RecoveryOutcome::fenced;
         }
@@ -143,17 +160,23 @@ public:
         if (staging_path) staging_ = host_.publication_staging(*staging_path).binding;
     }
 
+    std::optional<std::string> staging_identity() const {
+        if (!staging_) return {};
+        return staging().binding.chain.back();
+    }
+
     std::string prepare(const std::string& id, const Binding& root, const std::vector<std::string>& path, bool replace,
                         const unsigned char* content, size_t size) {
         validate_id(id);
         if (replace || path.size() != 1 || size > 524288 || prepared_.size() >= 32 || prepared_.contains(id)) unavailable();
         auto work = staging();
         const auto& directory = work.descriptor;
+        if (root.publication_staging_identity && root.publication_staging_identity != work.binding.chain.back()) unavailable();
         if (read_evidence(directory, "evidence-" + id)) unavailable();
         auto target = destination(root, path.front(), inspect(directory).unique_mount);
         struct stat existing {};
         if (::fstatat(target.descriptor.get(), path.front().c_str(), &existing, AT_SYMLINK_NOFOLLOW) == 0)
-            throw std::system_error(EEXIST, std::generic_category());
+            throw DestinationExists{};
         if (errno != ENOENT) unavailable();
 
         const auto stage = "stage-" + id;
@@ -196,8 +219,8 @@ public:
             attempted = true;
             if (rename_exclusive(work.descriptor, stage, checked.descriptor, current.target) < 0) {
                 if (errno != EEXIST) return PublicationOutcome::uncertain;
-                reconcile(id, current.root);
-                return PublicationOutcome::conflict;
+                return reconcile(id, current.root) == RecoveryOutcome::fenced
+                    ? PublicationOutcome::conflict : PublicationOutcome::uncertain;
             }
             sync_directory(checked.descriptor);
             sync_directory(work.descriptor);
@@ -215,9 +238,9 @@ public:
         if (!prepared.empty() && reconcile(id, prepared.mapped().root) != RecoveryOutcome::fenced) unavailable();
     }
 
-    RecoveryOutcome recover(const std::string& id, const Binding& root) {
+    RecoveryOutcome recover(const std::string& id, const Binding& root, bool never_dispatched = false) {
         if (prepared_.contains(id)) return RecoveryOutcome::unresolved;
-        try { return reconcile(id, root); }
+        try { return reconcile(id, root, never_dispatched); }
         catch (...) { return RecoveryOutcome::unresolved; }
     }
 

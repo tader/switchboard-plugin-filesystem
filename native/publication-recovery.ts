@@ -2,7 +2,7 @@ import { spawnNativeFolderWorker } from "./client.ts";
 import { reconcileInlinePublication } from "./inline-publication.ts";
 import { reconcileWindowsPublication } from "./windows/publication.ts";
 
-type Request = { publicationId: string; currentBinding: unknown };
+type Request = { publicationId: string; currentBinding: unknown; neverDispatched?: boolean };
 type Outcome = "completed" | "fenced" | "unresolved";
 
 /** Use a separate worker for a recovery request. No settings or data-plane handlers are exposed. */

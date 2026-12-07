@@ -98,7 +98,7 @@ try {
   assert.equal(observed.mode & 0o777n, 0o640n);
   assert.equal(observed.gid, BigInt(destinationGroup));
   await assert.rejects(publishInline(worker, "create", create, makeContext()), { code: "conflict" });
-  await assert.rejects(publishInline(worker, "replace", create, makeContext()), { code: "source_unavailable" });
+  await assert.rejects(publishInline(worker, "replace", create, makeContext()), /Native preparation outcome unavailable/);
 
   const interrupted = makeContext();
   await worker.invoke("publication.prepare", {
@@ -115,6 +115,13 @@ try {
   assert.equal(await recover(proof(publishing)), "completed");
   assert.equal(await recover(proof(publishing)), "completed");
   assert.equal((await stat(join(project, "report.txt"), { bigint: true })).ino, observed.ino);
+  const untouched = makeContext();
+  assert.equal(await recover(proof(untouched)), "unresolved");
+  assert.equal(await recover({ ...proof(untouched), neverDispatched: true }), "fenced");
+  const orphan = join(staging, "stage-" + untouched.publicationId);
+  await writeFile(orphan, "unverified");
+  assert.equal(await recover({ ...proof(untouched), neverDispatched: true }), "unresolved");
+  assert.equal(await readFile(orphan, "utf8"), "unverified");
   assert.equal(await recover(proof(interrupted)), "fenced");
   assert.equal(await recover(proof(interrupted)), "fenced");
   assert.equal(await recover(proof(denied)), "fenced");
@@ -126,9 +133,9 @@ try {
   await assert.rejects(stat(join(project, "interrupted.txt")), { code: "ENOENT" });
 
   worker = await spawnNativeFolderWorker(options);
-  await assert.rejects(publishInline(worker, "create", create, publishing), { code: "source_unavailable" });
+  await assert.rejects(publishInline(worker, "create", create, publishing), /Native preparation outcome unavailable/);
   await assert.rejects(publishInline(worker, "create", { ...create, path: ["interrupted.txt"] }, interrupted),
-    { code: "source_unavailable" });
+    /Native preparation outcome unavailable/);
   settings = nativeFolderSettings(worker);
   draft = new AbortController();
   const reopened = await settings.open({ signal: draft.signal, currentBinding: binding });

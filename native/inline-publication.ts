@@ -37,16 +37,22 @@ export async function publishInline(
       publicationId, disposition, path: args.path, data: content,
     }) as typeof prepared;
   } catch {
-    // At this point the worker has only written inside private staging.
-    throw reject("source_unavailable");
+    throw Error("Native preparation outcome unavailable");
   }
-  if ("status" in prepared) throw reject(prepared.code);
+  if ("status" in prepared) {
+    if (prepared.code === "conflict") throw reject(prepared.code);
+    throw Error("Native preparation outcome unavailable");
+  }
 
   try {
     await context.checkAccess();
     if (context.signal.aborted) throw reject("permission_denied");
   } catch (error) {
-    try { await worker.invoke("publication.discard", { publicationId, stage: prepared.stage }); } catch { /* Retired hosts clean up their own stages. */ }
+    try {
+      await worker.invoke("publication.discard", { publicationId, stage: prepared.stage });
+    } catch {
+      throw Error("Native stage cleanup unavailable");
+    }
     throw error;
   }
 
@@ -58,7 +64,7 @@ export async function publishInline(
   } catch {
     throw Error("Native publication outcome unavailable");
   }
-  if (result.status === "rejected") throw reject(result.code);
+  if (result.status === "rejected" && result.code === "conflict") throw reject(result.code);
   if (result.status !== "accepted") throw Error("Native publication outcome unavailable");
   return { status: "accepted" };
 }
@@ -68,7 +74,7 @@ export type PublicationRecovery = { state: "completed" | "fenced" | "unresolved"
 /** Recover with the original private binding from the durable core admission. Never replay a publish. */
 export async function reconcileInlinePublication(
   worker: NativeFolderWorker,
-  request: { publicationId: string; currentBinding: unknown },
+  request: { publicationId: string; currentBinding: unknown; neverDispatched?: boolean },
 ): Promise<PublicationRecovery> {
   try {
     const result = await worker.invoke("publication.reconcile", request) as PublicationRecovery;
