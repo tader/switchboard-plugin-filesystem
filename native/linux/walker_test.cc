@@ -20,7 +20,7 @@ void rejected(const std::function<void()>& operation, int code) {
 }
 
 int main(int argc, char** argv) {
-    assert(argc == 2);
+    assert(argc == 2 || argc == 4);
     auto pattern = fs::canonical(argv[1]).string() + "/linux-folder-walker-XXXXXX";
     const auto* scratch = ::mkdtemp(pattern.data());
     assert(scratch);
@@ -51,6 +51,12 @@ int main(int argc, char** argv) {
     rejected([&] { service.anchor("/proc"); }, ENOTSUP);
     const linux_folder::Descriptor filesystem_root(::open("/", O_PATH | O_DIRECTORY | O_CLOEXEC));
     rejected([&] { linux_folder::open_component(filesystem_root, "proc", true, true); }, EXDEV);
+
+    if (argc == 4) {
+        rejected([&] { service.anchor(argv[2]); }, ENOTSUP);
+        const auto whole = service.anchor(argv[3]);
+        assert(linux_folder::inspect(whole).same_object(linux_folder::inspect(filesystem_root)));
+    }
 
     std::cout << "Linux anchored directory containment checks passed\n";
 }

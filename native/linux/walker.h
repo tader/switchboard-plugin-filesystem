@@ -11,6 +11,9 @@
 
 #include <cerrno>
 #include <cstdint>
+#include <fstream>
+#include <sstream>
+#include <unordered_set>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -47,6 +50,8 @@ struct Identity {
     std::uint64_t inode;
     std::int64_t birth_seconds;
     std::uint32_t birth_nanos;
+
+    bool operator==(const Identity&) const = default;
 
     // A bind mount gives the same object a different mount ID.
     bool same_object(const Identity& other) const {
@@ -92,30 +97,70 @@ inline Descriptor open_component(const Descriptor& parent, const std::string& co
     return Descriptor(static_cast<int>(::syscall(SYS_openat2, parent.get(), component.c_str(), &how, sizeof(how))));
 }
 
+class WholeMounts {
+public:
+    WholeMounts() {
+        std::ifstream table("/proc/self/mountinfo");
+        if (!table) throw std::system_error(ENOTSUP, std::generic_category());
+        std::string line;
+        while (std::getline(table, line)) {
+            std::istringstream record(line);
+            std::uint64_t mount, parent;
+            std::string device, root;
+            if (!(record >> mount >> parent >> device >> root))
+                throw std::system_error(ENOTSUP, std::generic_category());
+            if (root == "/") whole_.insert(mount);
+        }
+        if (!table.eof()) throw std::system_error(ENOTSUP, std::generic_category());
+    }
+
+    void require(std::uint64_t mount) const {
+        if (!whole_.contains(mount)) throw std::system_error(ENOTSUP, std::generic_category());
+    }
+
+private:
+    std::unordered_set<std::uint64_t> whole_;
+};
+
+struct OpenChain {
+    Descriptor descriptor;
+    std::vector<Identity> chain;
+};
+
 class Walker {
 public:
     explicit Walker(std::vector<Identity> excluded) : excluded_(std::move(excluded)) {}
 
     // Use only for service-configured anchors or exclusions, never a peer-supplied path.
     Descriptor anchor(const std::string& absolute, bool directory = true) const {
-        if (absolute.empty() || absolute.front() != '/')
+        return open_chain(absolute, directory).descriptor;
+    }
+
+    OpenChain open_chain(const std::string& absolute, bool directory = true) const {
+        if (absolute.empty() || absolute.front() != '/' || absolute.size() >= 4096)
             throw std::system_error(EINVAL, std::generic_category());
+        const WholeMounts mounts;
         Descriptor current(::open("/", O_PATH | O_DIRECTORY | O_CLOEXEC));
-        reject_private(current);
+        std::vector<Identity> chain{inspect(current)};
+        mounts.require(chain.back().mount);
+        reject_private(chain.back());
         if (absolute != "/") {
             for (std::size_t offset = 1; ; ) {
+                if (chain.size() >= 129) throw std::system_error(EINVAL, std::generic_category());
                 const auto slash = absolute.find('/', offset);
                 const auto last = slash == std::string::npos;
                 auto child = open_component(current, absolute.substr(offset, slash - offset), !last || directory, false);
-                reject_private(child);
+                const auto identity = inspect(child);
+                mounts.require(identity.mount);
+                reject_private(identity);
+                chain.push_back(identity);
                 current = std::move(child);
                 if (last) break;
                 offset = slash + 1;
             }
         }
         require_supported_filesystem(current);
-        inspect(current);
-        return current;
+        return {std::move(current), std::move(chain)};
     }
 
     // The parent descriptor comes from anchor() or a previous child_directory().
@@ -134,10 +179,6 @@ public:
     }
 
 private:
-    void reject_private(const Descriptor& descriptor) const {
-        if (!excluded_.empty()) reject_private(inspect(descriptor));
-    }
-
     void reject_private(const Identity& identity) const {
         for (const auto& excluded : excluded_)
             if (identity.same_object(excluded))
