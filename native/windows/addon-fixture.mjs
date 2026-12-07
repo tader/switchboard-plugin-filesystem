@@ -13,47 +13,74 @@ function exercise(modulePath) {
   const privateParent = join(scratch, "Restricted");
   const hidden = join(privateParent, "hidden.txt");
   let host;
-  let separate;
+  let reopened;
   try {
     mkdirSync(visible);
     mkdirSync(privateParent);
     writeFileSync(hidden, "private fixture");
     const options = { roots: [scratch], privatePaths: [hidden] };
     host = createHost(options);
-    separate = createHost(options);
-    const [root] = host.invoke("roots", {});
+    const browse = (worker, draft, location) => worker.invoke("folders.browse", { draft, location });
+    const { location } = host.invoke("folders.open", { draft: "first" });
+    const [root] = browse(host, "first", location).children;
     assert.equal(root.selectable, false);
-    const children = host.invoke("browse", { location: root.location });
+    const { children, parent, selection } = browse(host, "first", root.location);
+    assert.equal(parent, location);
+    assert.equal(selection, undefined);
     const selectable = children.find((entry) => entry.name === "Visible");
     const browseOnly = children.find((entry) => entry.name === "Restricted");
     assert.equal(selectable?.selectable, true);
     assert.equal(browseOnly?.selectable, false);
-    assert.deepEqual(host.invoke("browse", { location: browseOnly.location }), []);
+    assert.deepEqual(browse(host, "first", browseOnly.location).children, []);
     assert.doesNotMatch(JSON.stringify({ root, children }), /hidden\.txt|[a-z]:\\|[Ii]dentity/);
-    assert.throws(() => host.invoke("bind", { location: browseOnly.location }), { code: "invalid_handle" });
-    assert.throws(() => separate.invoke("browse", { location: root.location }), { code: "invalid_handle" });
-    assert.throws(() => host.invoke("browse", { location: visible }), (error) => !error.message.includes(scratch));
+    const prepare = (worker, draft, request, allowWrite = false) =>
+      worker.invoke("folders.prepare", { draft, ...request, allowWrite });
+    assert.throws(() => prepare(host, "first", { selection: browseOnly.location }), { code: "invalid_handle" });
+    host.invoke("folders.open", { draft: "other" });
+    assert.throws(() => browse(host, "other", root.location), { code: "invalid_handle" });
+    assert.throws(() => browse(host, "first", visible), (error) => !error.message.includes(scratch));
     assert.throws(() => createHost({ ...options, privatePaths: [join(scratch, "missing")] }),
       { code: "source_unavailable" });
-    const pin = host.invoke("bind", { location: selectable.location });
-    assert.match(pin.binding, /^[a-f0-9]{32}$/);
+    const chosen = browse(host, "first", selectable.location).selection;
+    assert.throws(() => prepare(host, "first", { selection: chosen }, true), { code: "write_unavailable" });
+    const { pin, binding } = prepare(host, "first", { selection: chosen });
+    assert.match(pin, /^[a-f0-9]{32}$/);
+    const saved = JSON.parse(JSON.stringify(binding));
+    assert.equal(saved.version, 1);
+    assert.equal(saved.path, visible);
+    assert.ok(saved.chain.every((identity) => /^[a-f0-9]{64}$/.test(identity)));
     const moved = join(scratch, "Moved");
     assert.throws(() => renameSync(visible, moved));
-    host.invoke("release", { handle: pin.binding });
+    host.invoke("folders.release", { draft: "other", pin });
+    assert.throws(() => renameSync(visible, moved));
+    host.invoke("folders.release", { draft: "first", pin });
+    host.invoke("folders.closeDraft", { draft: "first" });
+    assert.throws(() => browse(host, "first", chosen), { code: "invalid_handle" });
+    host.close();
+
+    reopened = createHost(options);
+    const opening = reopened.invoke("folders.open", { draft: "retained", currentBinding: saved });
+    assert.equal(opening.path, visible);
+    assert.throws(() => prepare(reopened, "retained", { currentBinding: saved }, true),
+      { code: "write_unavailable" });
+    const retained = prepare(reopened, "retained", { currentBinding: saved });
+    assert.deepEqual(retained.binding, saved);
+    assert.notEqual(retained.pin, pin);
+    assert.throws(() => renameSync(visible, moved));
+    reopened.invoke("folders.closeDraft", { draft: "retained" });
     renameSync(visible, moved);
     mkdirSync(visible);
-    assert.throws(() => host.invoke("bind", { location: selectable.location }), { code: "source_changed" });
-    host.invoke("release", { handle: selectable.location });
-    assert.throws(() => host.invoke("browse", { location: selectable.location }), { code: "invalid_handle" });
-    const held = host.invoke("browse", { location: root.location }).find((entry) => entry.name === "Visible");
-    host.invoke("bind", { location: held.location });
-    host.close();
-    host.close();
-    assert.throws(() => host.invoke("roots", {}), { code: "source_unavailable" });
-    renameSync(visible, join(scratch, "AfterClose"));
+    const stale = reopened.invoke("folders.open", { draft: "stale", currentBinding: saved });
+    assert.equal(stale.unavailable, true);
+    assert.equal(stale.path, undefined);
+    assert.equal(browse(reopened, "stale", stale.location).name, "Locations");
+    assert.throws(() => prepare(reopened, "stale", { currentBinding: saved }), { code: "source_changed" });
+    reopened.close();
+    reopened.close();
+    assert.throws(() => reopened.invoke("folders.open", { draft: "closed" }), { code: "source_unavailable" });
   } finally {
     host?.close();
-    separate?.close();
+    reopened?.close();
     rmSync(scratch, { recursive: true, force: true });
   }
 }
