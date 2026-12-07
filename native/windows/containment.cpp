@@ -3,11 +3,15 @@
 #endif
 
 #include "containment.h"
+#include <aclapi.h>
+#include <sddl.h>
 #include <winternl.h>
 
 #include <algorithm>
 #include <bit>
 #include <cstddef>
+#include <cstring>
+#include <memory>
 
 namespace filesystem_windows {
 namespace {
@@ -125,7 +129,8 @@ Handle volume_root(wchar_t drive_letter) {
 }
 
 Object open_relative(const Object& parent, std::wstring_view leaf, PrivateObjects private_objects,
-                     bool allow_staging) {
+                     bool allow_staging, ACCESS_MASK access = FILE_READ_DATA,
+                     ULONG sharing = FILE_SHARE_READ | FILE_SHARE_WRITE) {
     if (!parent.directory || !valid_leaf(leaf, allow_staging)) throw Failure::invalid_path;
     policy_for(parent.identity, private_objects);
 
@@ -150,8 +155,8 @@ Object open_relative(const Object& parent, std::wstring_view leaf, PrivateObject
     // The open addresses precisely one relative leaf and never follows a redirect.
     constexpr ULONG open_reparse_point = 0x00200000;
     constexpr ULONG synchronous = 0x00000020;
-    const auto result = open_file(&raw, SYNCHRONIZE | FILE_READ_ATTRIBUTES | FILE_READ_DATA,
-                                  &attributes, &status, FILE_SHARE_READ | FILE_SHARE_WRITE,
+    const auto result = open_file(&raw, SYNCHRONIZE | FILE_READ_ATTRIBUTES | access,
+                                  &attributes, &status, sharing,
                                   open_reparse_point | synchronous);
     if (result < 0) throw Failure::unavailable;
     auto object = inspect(Handle(raw), private_objects);
@@ -161,6 +166,116 @@ Object open_relative(const Object& parent, std::wstring_view leaf, PrivateObject
         throw Failure::invalid_path;
     }
     return object;
+}
+
+struct LocalFreeDeleter {
+    void operator()(void* value) const noexcept { LocalFree(value); }
+};
+using Security = std::unique_ptr<void, LocalFreeDeleter>;
+
+Security descriptor(std::wstring_view sddl) {
+    PSECURITY_DESCRIPTOR raw = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(std::wstring(sddl).c_str(),
+            SDDL_REVISION_1, &raw, nullptr)) throw Failure::unavailable;
+    return Security(raw);
+}
+
+Security permissions(HANDLE file) {
+    PSECURITY_DESCRIPTOR raw = nullptr;
+    if (GetSecurityInfo(file, SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION,
+            nullptr, nullptr, nullptr, nullptr, &raw) != ERROR_SUCCESS) throw Failure::unavailable;
+    return Security(raw);
+}
+
+PSID owner(const Security& security) {
+    PSID sid;
+    BOOL defaulted;
+    if (!GetSecurityDescriptorOwner(security.get(), &sid, &defaulted) || !sid) throw Failure::unavailable;
+    return sid;
+}
+
+PACL acl(const Security& security, bool label = false) {
+    PACL result;
+    BOOL present, defaulted;
+    const auto read = label ? GetSecurityDescriptorSacl : GetSecurityDescriptorDacl;
+    if (!read(security.get(), &present, &result, &defaulted)) throw Failure::unavailable;
+    return present ? result : nullptr;
+}
+
+bool same_acl(PACL first, PACL second) {
+    if (!first || !second) return first == second;
+    return first->AclSize == second->AclSize && std::memcmp(first, second, first->AclSize) == 0;
+}
+
+bool is_protected(const Security& security) {
+    SECURITY_DESCRIPTOR_CONTROL control;
+    DWORD revision;
+    if (!GetSecurityDescriptorControl(security.get(), &control, &revision)) throw Failure::unavailable;
+    return (control & SE_DACL_PROTECTED) != 0;
+}
+
+std::wstring service_sid() {
+    HANDLE raw;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw)) throw Failure::unavailable;
+    const Handle token(raw);
+    DWORD needed = 0;
+    GetTokenInformation(raw, TokenUser, nullptr, 0, &needed);
+    if (!needed) throw Failure::unavailable;
+    std::vector<std::byte> value(needed);
+    if (!GetTokenInformation(raw, TokenUser, value.data(), needed, &needed)) throw Failure::unavailable;
+    LPWSTR text;
+    if (!ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(value.data())->User.Sid, &text)) {
+        throw Failure::unavailable;
+    }
+    const Security cleanup(text);
+    return text;
+}
+
+Handle create_stage(const Object& stage_directory, std::wstring_view name, const Security& security) {
+    using CreateFile = NTSTATUS (NTAPI*)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK,
+        PLARGE_INTEGER, ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
+    static const auto create = std::bit_cast<CreateFile>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateFile"));
+    if (!create || !valid_leaf(name, false)) throw Failure::unavailable;
+    const auto size = static_cast<USHORT>(name.size() * sizeof(wchar_t));
+    UNICODE_STRING leaf{size, size, const_cast<wchar_t*>(name.data())};
+    OBJECT_ATTRIBUTES attributes{};
+    attributes.Length = sizeof(attributes);
+    attributes.RootDirectory = stage_directory.handle.get();
+    attributes.ObjectName = &leaf;
+    attributes.SecurityDescriptor = security.get();
+    attributes.Attributes = OBJ_CASE_INSENSITIVE;
+    HANDLE raw = INVALID_HANDLE_VALUE;
+    IO_STATUS_BLOCK status{};
+    constexpr ULONG create_new = 2;
+    constexpr ULONG no_follow_sync_file = 0x00200060;
+    if (create(&raw, DELETE | SYNCHRONIZE | FILE_WRITE_DATA | READ_CONTROL | WRITE_DAC, &attributes,
+               &status, nullptr, FILE_ATTRIBUTE_NORMAL, 0, create_new, no_follow_sync_file, nullptr, 0) < 0) {
+        throw Failure::unavailable;
+    }
+    return Handle(raw);
+}
+
+void rename_replacement(HANDLE stage, HANDLE parent, std::wstring_view leaf) {
+    using SetInformation = NTSTATUS (NTAPI*)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, ULONG);
+    static const auto set_information =
+        std::bit_cast<SetInformation>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSetInformationFile"));
+    if (!set_information) throw Failure::unavailable;
+    constexpr auto header = offsetof(FILE_RENAME_INFO, FileName);
+    const auto length = leaf.size() * sizeof(wchar_t);
+    alignas(FILE_RENAME_INFO) std::array<std::byte, header + 255 * sizeof(wchar_t)> buffer{};
+    auto* info = reinterpret_cast<FILE_RENAME_INFO*>(buffer.data());
+    info->Flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+    info->RootDirectory = parent;
+    info->FileNameLength = static_cast<DWORD>(length);
+    std::memcpy(info->FileName, leaf.data(), length);
+    // This atomic NTFS rename is the externally visible publication boundary.
+    IO_STATUS_BLOCK status{};
+    constexpr ULONG rename_ex = 65;
+    const auto size = static_cast<ULONG>(std::max(sizeof(FILE_RENAME_INFO), header + length));
+    if (set_information(stage, &status, info, size, rename_ex) < 0) {
+        throw Failure::unavailable;
+    }
 }
 
 std::vector<Object> walk_path(std::wstring_view path, PrivateObjects private_objects,
@@ -258,6 +373,63 @@ Directory bind_directory(std::wstring_view path, std::span<const Identity> obser
         throw Failure::changed_identity;
     }
     return directory;
+}
+
+void publish_replacement(const Directory& destination, std::wstring_view name,
+                         std::wstring_view stage_name, std::span<const std::byte> bytes,
+                         PrivateObjects private_objects) {
+    if (destination.chain.size() < 2 || !valid_leaf(name, false) || bytes.size() > 1024 * 1024) {
+        throw Failure::invalid_path;
+    }
+    const auto& original = destination.leaf();
+    const auto& ancestor = destination.chain[destination.chain.size() - 2];
+    auto parent = open_relative(ancestor, original.name, private_objects, false, FILE_ADD_FILE);
+    if (parent.identity != original.identity || parent.policy != DirectoryPolicy::eligible) {
+        throw Failure::changed_identity;
+    }
+    auto staging = open_relative(parent, L".switchboard-staging", {}, true, FILE_ADD_FILE | READ_CONTROL);
+    if (!staging.directory) throw Failure::invalid_path;
+    const auto sid = service_sid();
+    const auto expected = descriptor(L"O:" + sid + L"D:P(A;OICI;FA;;;" + sid + L")");
+    const auto folder_security = permissions(staging.handle.get());
+    if (!EqualSid(owner(expected), owner(folder_security)) || !is_protected(folder_security) ||
+        !same_acl(acl(expected), acl(folder_security))) throw Failure::unavailable;
+
+    constexpr ULONG share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    constexpr ACCESS_MASK access = FILE_WRITE_DATA | READ_CONTROL;
+    auto target = open_relative(parent, name, private_objects, false, access, share);
+    const auto target_security = permissions(target.handle.get());
+    if (target.directory || !EqualSid(owner(expected), owner(target_security)) ||
+        !is_protected(target_security) || !acl(target_security)) throw Failure::unavailable;
+
+    const auto private_file = descriptor(L"O:" + sid + L"D:P(A;;FA;;;" + sid + L")");
+    auto stage = create_stage(staging, stage_name, private_file);
+    try {
+        DWORD written = 0;
+        if (!WriteFile(stage.get(), bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr) ||
+            written != bytes.size() || !FlushFileBuffers(stage.get())) throw Failure::unavailable;
+        const auto stage_security = permissions(stage.get());
+        if (!EqualSid(owner(expected), owner(stage_security)) ||
+            !same_acl(acl(target_security, true), acl(stage_security, true)) ||
+            SetSecurityInfo(stage.get(), SE_FILE_OBJECT,
+                            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                            nullptr, nullptr, acl(target_security), nullptr) != ERROR_SUCCESS) {
+            throw Failure::unavailable;
+        }
+        const auto after = permissions(stage.get());
+        if (!is_protected(after) || !same_acl(acl(target_security), acl(after)) ||
+            !FlushFileBuffers(stage.get())) throw Failure::unavailable;
+        auto current = open_relative(parent, name, private_objects, false, access, share);
+        const auto current_security = permissions(current.handle.get());
+        if (current.identity != target.identity || !EqualSid(owner(current_security), owner(target_security)) ||
+            !is_protected(current_security) || !same_acl(acl(current_security), acl(target_security)) ||
+            !same_acl(acl(current_security, true), acl(target_security, true))) throw Failure::changed_identity;
+        rename_replacement(stage.get(), parent.handle.get(), current.name);
+    } catch (...) {
+        FILE_DISPOSITION_INFO remove{TRUE};
+        SetFileInformationByHandle(stage.get(), FileDispositionInfo, &remove, sizeof(remove));
+        throw;
+    }
 }
 
 }

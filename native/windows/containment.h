@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -79,6 +80,12 @@ std::vector<DirectoryEntry> list_directories(const Object& parent, PrivateObject
 
 // Binding requires the entire observed chain and an eligible leaf.
 Directory bind_directory(std::wstring_view path, std::span<const Identity> observed,
+                         PrivateObjects private_objects);
+
+// Replace a direct child with already-staged bytes. Only the final
+// handle-relative rename changes the destination namespace.
+void publish_replacement(const Directory& destination, std::wstring_view name,
+                         std::wstring_view stage_name, std::span<const std::byte> bytes,
                          PrivateObjects private_objects);
 
 }

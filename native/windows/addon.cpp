@@ -248,6 +248,11 @@ public:
         drafts_.erase(draft);
     }
 
+    void replace(const Binding& binding, std::wstring_view name, std::span<const std::byte> bytes) {
+        const auto destination = reopen(binding);
+        publish_replacement(destination, name, L"stage-" + new_token(), bytes, policy());
+    }
+
 private:
     struct Root {
         std::wstring name;
@@ -446,11 +451,32 @@ napi_value invoke(napi_env env, napi_callback_info info) {
         if (count != args.size()) throw Failure::unavailable;
         const auto operation = text(env, args[0], 32);
         const auto input = args[1];
-        const auto draft = text(env, property(env, input, "draft"), 64);
         auto host = [&]() -> Host& {
             if (!state.host) throw Failure::unavailable;
             return *state.host;
         };
+        if (operation == L"publication.replace") {
+            const auto binding = read_binding(env, property(env, input, "binding"));
+            if (!binding) throw Failure::invalid_path;
+            const auto name = text(env, property(env, input, "name"), 255);
+            const auto data = property(env, input, "bytes");
+            napi_typedarray_type type;
+            std::size_t length, offset;
+            napi_value backing;
+            void* bytes;
+            check(napi_get_typedarray_info(env, data, &type, &length, &bytes, &backing, &offset));
+            if (type != napi_uint8_array || length > 1024 * 1024) throw Failure::invalid_path;
+            const auto published = string(env, L"published");
+            const auto rejected = string(env, L"rejected");
+            auto& current = host();
+            try {
+                current.replace(*binding, name, {static_cast<const std::byte*>(bytes), length});
+            } catch (Failure) {
+                return rejected;
+            }
+            return published;
+        }
+        const auto draft = text(env, property(env, input, "draft"), 64);
         if (operation == L"folders.open") {
             auto binding = read_binding(env, property(env, input, "currentBinding"));
             const auto opened = host().open(draft, std::move(binding));

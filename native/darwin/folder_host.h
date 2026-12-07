@@ -106,16 +106,20 @@ inline std::string leaf_name(const std::string& path) {
     return path == "/" ? path : path.substr(path.find_last_of('/') + 1);
 }
 
-inline void require_write(const Descriptor& fd) {
-    struct statfs filesystem {};
-    if (::fstatfs(fd.get(), &filesystem) < 0 || (filesystem.f_flags & MNT_RDONLY) ||
-        ::faccessat(fd.get(), ".", W_OK | X_OK, AT_EACCESS) < 0) unavailable();
+inline void require_no_acl(const Descriptor& fd) {
     const auto acl = ::acl_get_fd_np(fd.get(), ACL_TYPE_EXTENDED);
     if (acl) {
         ::acl_free(acl);
         unavailable();
     }
     if (errno != ENOENT) unavailable();
+}
+
+inline void require_write(const Descriptor& fd) {
+    struct statfs filesystem {};
+    if (::fstatfs(fd.get(), &filesystem) < 0 || (filesystem.f_flags & MNT_RDONLY) ||
+        ::faccessat(fd.get(), ".", W_OK | X_OK, AT_EACCESS) < 0) unavailable();
+    require_no_acl(fd);
 }
 
 struct Location {
@@ -271,6 +275,38 @@ public:
             if (hidden(root)) unavailable();
             roots_.push_back(std::move(root));
         }
+    }
+
+    OpenFolder publication_root(const Binding& binding) const {
+        if (closed_) unavailable();
+        validate_policy();
+        auto folder = reopen(binding);
+        if (!selectable(folder.binding)) unavailable();
+        require_write(folder.descriptor);
+        return folder;
+    }
+
+    OpenFolder publication_parent(const Binding& binding, const std::vector<std::string>& parts) const {
+        auto folder = publication_root(binding);
+        const Walker walker({});
+        for (size_t i = 0; i + 1 < parts.size(); ++i) {
+            auto child = walker.child_directory(folder.descriptor, parts[i]);
+            folder.binding.chain.push_back(stable_identity(child, inspect(child)));
+            if (!selectable(folder.binding)) unavailable();
+            folder.descriptor = std::move(child);
+        }
+        return folder;
+    }
+
+    OpenFolder publication_staging(const std::string& path) const {
+        validate_policy();
+        auto stage = open_path(path, true);
+        if (!hidden(stage.binding)) unavailable();
+        struct stat status {};
+        if (::fstat(stage.descriptor.get(), &status) < 0 || !S_ISDIR(status.st_mode) ||
+            status.st_uid != ::geteuid() || (status.st_mode & 07777) != 0700) unavailable();
+        require_write(stage.descriptor);
+        return stage;
     }
 
     Location open(const std::string& key, const std::optional<Binding>& current) {
