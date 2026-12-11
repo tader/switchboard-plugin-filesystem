@@ -1,0 +1,47 @@
+name: Merge checked pull requests
+on:
+  workflow_run:
+    workflows: [Check plugin]
+    types: [completed]
+  schedule:
+    - cron: '3-58/5 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+concurrency:
+  group: merge-checked-pull-requests
+  cancel-in-progress: false
+jobs:
+  merge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      # Workflows that run on pushes to main; dispatched after a bot merge.
+      AFTER_MERGE: check.yml release-please.yml
+    steps:
+      # Run trusted workflow code only; never check out a pull request.
+      - name: Merge a fully checked pull request
+        shell: bash
+        run: |
+          set -euo pipefail
+          candidates=$(mktemp)
+          trap 'rm -f "$candidates"' EXIT
+          gh pr list --repo "$GH_REPO" --base main --state open --limit 1000 \
+            --json number,isDraft,isCrossRepository,reviewDecision,mergeStateStatus,headRefOid \
+            --jq '.[] | select(.isDraft == false and .isCrossRepository == false and .reviewDecision != "CHANGES_REQUESTED" and .mergeStateStatus == "CLEAN") | [.number, .headRefOid] | @tsv' > "$candidates"
+          while IFS=$'\t' read -r number sha; do
+            # Recheck GitHub protection at merge time and reject a changed head.
+            # No admin bypass; main requires all CI jobs and resolved conversations.
+            gh pr merge "$number" --repo "$GH_REPO" --squash --match-head-commit "$sha"
+            # GITHUB_TOKEN merges do not trigger push workflows. Explicitly
+            # continue main validation and the release pipeline.
+            for workflow in $AFTER_MERGE; do
+              gh workflow run "$workflow" --repo "$GH_REPO" --ref main
+            done
+            # Other pull requests must first be updated/tested against new main.
+            break
+          done < "$candidates"
