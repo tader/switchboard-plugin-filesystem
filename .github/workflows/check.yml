@@ -14,7 +14,10 @@ jobs:
         with:
           node-version: '24'
           package-manager-cache: false
-      - name: Load the plugin entry module
+      - run: npm ci --ignore-scripts
+      - run: npm run check
+      - run: npm test
+      - name: Load the legacy plugin entry module
         run: node -e 'import("./index.ts").then((m) => { if (typeof m.default !== "function") throw new Error("index.ts must default-export setup") })'
       - name: Compile Python helpers
         run: python3 -m py_compile helper.py windows_helper.py verification/*.py

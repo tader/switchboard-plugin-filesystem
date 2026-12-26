@@ -2,20 +2,49 @@
   "id": "filesystem-local",
   "name": "Local folders",
   "version": "0.1.0",
-  "description": "Expose selected folders through the Switchboard filesystem contract.",
-  "settings": [
-    {
-      "key": "pythonPath",
-      "label": "Python executable",
-      "description": "Absolute path to the host Python 3 executable. Linux and macOS default to /usr/bin/python3."
-    },
-    {
-      "key": "windowsPublication",
-      "label": "Windows publication preview",
-      "type": "boolean",
-      "default": false,
-      "advanced": true,
-      "description": "Enable whole-file publication and staged transfers on a disposable NTFS folder during native verification."
-    }
-  ]
+  "description": "Share a dedicated local folder through host-managed file operations.",
+  "main": "isolated.ts",
+  "permissions": {
+    "version": 1,
+    "required": [
+      {
+        "type": "filesystem",
+        "root": "files",
+        "listing": true,
+        "contractOnly": true,
+        "mode": "read"
+      }
+    ],
+    "optional": [
+      {
+        "feature": "create",
+        "reason": "Let clients create new files",
+        "grants": [
+          {
+            "type": "filesystem",
+            "root": "files",
+            "listing": true,
+            "contractOnly": true,
+            "mode": "read-write",
+            "clientCreate": true
+          }
+        ]
+      },
+      {
+        "feature": "modify",
+        "reason": "Let clients create, replace and permanently delete files",
+        "grants": [
+          {
+            "type": "filesystem",
+            "root": "files",
+            "listing": true,
+            "contractOnly": true,
+            "mode": "read-write",
+            "clientCreate": true,
+            "clientModify": true
+          }
+        ]
+      }
+    ]
+  }
 }
