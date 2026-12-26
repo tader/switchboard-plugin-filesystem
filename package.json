@@ -3,5 +3,13 @@
   "version": "0.1.0",
   "private": true,
   "license": "MIT",
-  "type": "module"
+  "type": "module",
+  "scripts": {
+    "check": "tsc --noEmit -p .",
+    "test": "node --test test/*.test.ts"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.0",
+    "@types/node": "^24.0.0"
+  }
 }
