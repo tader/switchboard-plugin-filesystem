@@ -5,35 +5,54 @@ adminOnly: true
 
 # Local folders
 
-Share a dedicated folder on macOS or Linux. Switchboard handles file operations directly. Plugin code receives no file contents, host paths, network or program permissions. Windows folder access is blocked in this version.
+Share folders used by local applications you trust. If another local program moves a directory or adds another name for a file while Switchboard is using it, an in-flight operation can continue on the previously opened object, including after it has moved outside the folder. An editor and an upload can save different versions of the same note. The last successful replacement wins. A read-only share still allows local applications to change the folder.
 
-## Set up the host
+## Host setup
 
-Run Switchboard as a dedicated user. Choose a stable local directory owned by that user with permissions 0700 under trusted parent directories, outside the server data directory. Keep other writers, shared mounts, credentials, configuration and executables out of it. Back it up separately. The managed instance backup does not include shared folders.
+Use a Switchboard build that includes filesystem v1. Set `SWITCHBOARD_SHARED_CONTRACTS=1` in the Switchboard server environment and restart it. For peer access, set it on both Switchboard instances and restart both. This setting enables filesystem contract calls and peer negotiation.
 
-Get the directory identity with `stat -f '%d:%i' /path/to/share` on macOS or `stat -c '%d:%i' /path/to/share` on Linux. Add a folder entry to `isolated-private/plugin-resources.json` in the server data directory. Preserve other entries. Replace the sample path, identity and user ID. For an installation from the repository root, use the source below including the final slash. For the nested variant append `plugins/filesystem-local`. For a manual installation use `manual`.
+Run the server as an unprivileged user with access to the selected folders. On Linux, this build uses `/usr/bin/python3`, the kernel's `openat2` and filesystem support for statx birth time, exclusive rename and atomic replacement. Qualification used x86-64 Linux 7.0.14-14-pve and local ZFS.
+
+On macOS, qualification used macOS 27.2.1 (26B131) on M1 arm64 and local case-insensitive APFS. Replacing a destination with an extended ACL returns `operation_not_supported` and preserves the original bytes and ACL.
+
+On Windows, qualification used Windows 11 Pro 25H2 build 26200.9974 and local NTFS. Junction and hard-link rejection passed. Native file-symlink rejection remains unverified, and the fixture check was waived. Set the absolute path to Python 3 in **Plugins → Local folders**. Use `python -I windows_helper.py enroll C:\path\to\selected-folder notes read-only` to enroll a disposable folder. To qualify whole-file publication and staged transfers, enroll a disposable read/write root and enable **Windows publication preview**.
+
+Install the plugin directory as `plugins/filesystem-local` in the Switchboard data directory. As the account running Switchboard, run the helper once for each root. The command prints a root record for the private configuration.
+
+```sh
+/usr/bin/python3 -I helper.py enroll /path/to/selected-folder notes read-write
+```
+
+Pick a fresh ID for each folder and use `read-only` for folders that connections should never change. Select disjoint directories. A writable root uses an owner-only `.switchboard-staging` directory created during enrollment. Keep that directory in place and out of local editor and sync workflows.
+
+Generate a random enrollment key and its SHA-256 digest locally. For example, the following prints the key followed by the digest:
+
+```sh
+node -e 'const {randomBytes,createHash}=require("node:crypto");const key=randomBytes(32).toString("base64url");console.log(key);console.log(createHash("sha256").update(key).digest("hex"))'
+```
+
+Save an owner-only `plugin-data/filesystem-local/folders.json` in the Switchboard data directory. Put the complete records printed at enrollment in `roots`. Each connection profile can select several of those IDs and narrow a writable root to read-only. Use an arbitrary unique generation for the initial profile. Keep the enrollment key private and store only its digest in the file.
 
 ```json
 {
-  "folders": [{
-    "plugin": "filesystem-local", "source": "tader/switchboard-plugin-filesystem/",
-    "user": "example-user-id", "root": "files", "alias": "reports",
-    "path": "/srv/reports", "directoryId": "123:456",
-    "listing": true, "writable": false
-  }]
+  "roots": [],
+  "profiles": [
+    {
+      "id": "editor",
+      "generation": "initial-editor",
+      "keyHash": "replace-with-the-64-character-hex-digest",
+      "roots": { "notes": "read-write" }
+    }
+  ]
 }
 ```
 
-Install one variant and approve folder listing. Add a new connection, enter the alias and enable listing. Allow only trusted clients to use the connection. Each authorized client can list and read the files.
+Restart Switchboard to load the configuration. In **Connect → Local folders**, use the enrollment key for the profile. Share the resulting connection and issue scoped tokens using the usual Switchboard controls. Clients see named root IDs and their effective modes. They use literal path segments and discover supported operations through the filesystem contract.
 
-## Optional writes
+To revoke a profile for all its connections, remove it from the private configuration and restart. To change a profile's binding to a different enrolled folder, give it a new generation and create a fresh connection. When a selected directory is moved or replaced, verify and re-enroll the intended directory before granting access to it again.
 
-For new files, approve the creation feature, set `writable` and `clientCreate` to true in the entry and enable creation and its feature on the connection. For replacement and permanent deletion, approve the modification feature, also set `clientModify` to true and enable modification, creation and listing on the connection. The modification feature includes creation. Use a fresh idempotency key per change and reuse it only to retry that same change.
+## Transfers and failures
 
-Replacement is not atomic. A file can briefly be absent. If the operation is interrupted or another process writes concurrently, stop writes and inspect the folder, including hidden `.previous-` and `.pending-` files, before retrying. Do not remove recovery files until you have verified the contents and backup.
+Use bounded ranges for large reads and staged uploads for large writes. A transfer can resume after the connection to a peer drops. Query upload status for the authoritative next byte offset. Restarting Switchboard clears unfinished stages. An idle stage expires after 30 minutes. Before retrying a write with an uncertain result, inspect the destination or current transfer status.
 
-## Upgrade and limits
-
-Earlier connections, helper settings and folder profiles are not imported. Create fresh connections and assign client access again. The original files stay in place. Keep the old configuration until you have checked access.
-
-Use up to 1,000 entries. Only direct regular files with one link and at most 48 KiB are supported. Names may contain ASCII letters, digits, underscores, hyphens and dots, with no initial dot. The maximum length is 180 characters. Subdirectories, renames, staged transfers and jobs are unavailable.
+The adapter skips restricted listing entries and returns incomplete coverage. Links, mount redirects, special files, and multiply linked files are outside the exposed namespace. A destination that is busy or changes during validation may cause the operation to fail. The adapter serializes its own short filesystem operations across connections. Concurrent local editors continue to use normal filesystem saves.

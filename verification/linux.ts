@@ -46,8 +46,7 @@ async function launch(name: string) {
   fs.mkdirSync(exports);
   if (name === "origin") {
     fs.mkdirSync(pluginDir);
-    fs.copyFileSync(path.join(plugin, "verification/legacy-manifest.json"), path.join(pluginDir, "plugin.json"));
-    for (const file of ["package.json", "index.ts", "filesystem-v1.json", helper])
+    for (const file of ["plugin.json", "package.json", "index.ts", "filesystem-v1.json", helper])
       fs.copyFileSync(path.join(plugin, file), path.join(pluginDir, file));
     const roots = ["rw", "ro"].map(id => {
       const root = path.join(exports, id);
